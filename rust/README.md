@@ -1,6 +1,6 @@
-# Rust migration milestone 1
-The original C++ and Python files remain unchanged. This dependency-free crate ports typed tags, address lookup, output masking, big-endian image snapshots, atomic input batches, a synchronous scan cycle, RUN/STOP/FAULT/RESET, single scan, and timing diagnostics.
+# Rust migration
+Milestone 1 ports typed tags, address lookup, output masking, big-endian image snapshots, atomic input batches, a synchronous scan cycle, RUN/STOP/FAULT/RESET, single scan and timing diagnostics.
 
-Run `cargo test --workspace` from the repository root. The Rust core is not yet a drop-in replacement for the native Studio CPU. It lacks periodic OB scheduling, shared raw DB writes, FB/FC execution, parsers, C ABI DLL loading, communication adapters, and Studio integration. Watchdog checks are cooperative/post-execution; no hard real-time or safety PLC guarantees. Physical equipment must have independent safety and watchdog mechanisms.
+Milestone 2 adds startup/main/cyclic OB definitions, priority-ordered scan-boundary dispatch, fixed-phase releases, missed-release coalescing, per-OB timing/watchdog diagnostics, and main-only single stepping. The main runtime's outer tick must be configured no slower than the shortest OB period. This scheduler does not yet interrupt a running OB at network checkpoints; arbitrary callbacks must return promptly, and callback-owned state is not reset automatically. No hard real-time or safety PLC guarantees.
 
-Next: achieve C++ parity before implementing Siemens TIA XML and Mitsubishi GX Works importers. Customer project exports are not included.
+Run `cargo test --workspace` from the repository root. Remaining parity work includes cooperative network checkpoints, shared raw DB writes, FB/FC execution, parsers, C ABI DLL loading, communication adapters and Studio integration. Siemens and Mitsubishi importers follow parity. Customer project exports are not included. Physical equipment requires independent safety and watchdog mechanisms.

@@ -7,6 +7,7 @@ pub struct Diagnostics{pub cycles:u64,pub overruns:u64,pub last:Duration,pub max
 pub trait Program{
     fn startup(&mut self,_:&mut Memory)->Result<()>{Ok(())}
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>;
+    fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.execute(m,elapsed)}
     fn reset(&mut self)->Result<()>{Ok(())}
 }
 pub trait Io{fn read_inputs(&mut self,m:&mut Memory)->Result<()>;fn write_outputs(&mut self,m:&Memory)->Result<()>;}
@@ -20,6 +21,7 @@ impl<P:Program,I:Io> Runtime<P,I>{
     }
     pub fn state(&self)->State{self.state}
     pub fn memory(&self)->&Memory{&self.memory}
+    pub fn program(&self)->&P{&self.program}
     pub fn diagnostics(&self)->&Diagnostics{&self.diagnostics}
     pub fn fault(&self)->Option<&str>{self.fault.as_deref()}
     fn safe(&mut self)->Result<()>{self.memory.zero_outputs();self.io.write_outputs(&self.memory)}
@@ -37,7 +39,7 @@ impl<P:Program,I:Io> Runtime<P,I>{
     pub fn run_once(&mut self)->Result<()>{if self.state!=State::Run{return Err("RUN required".into());}self.scan(true)}
     fn scan(&mut self,publish:bool)->Result<()>{
         let t=Instant::now();let elapsed=self.previous.map_or(self.period,|p|t.duration_since(p));self.previous=if publish{Some(t)}else{None};
-        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}self.program.execute(&mut self.memory,elapsed)?;if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}Ok(())})();
+        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}if publish{self.program.execute(&mut self.memory,elapsed)?;}else{self.program.step(&mut self.memory,elapsed)?;}if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}Ok(())})();
         let d=t.elapsed();let x=&mut self.diagnostics;x.cycles=x.cycles.saturating_add(1);x.last=d;x.max=x.max.max(d);x.min=Some(x.min.map_or(d,|v|v.min(d)));if d>self.period{x.overruns=x.overruns.saturating_add(1);}r.map_err(|e|self.fail(e))
     }
     pub fn tick(&mut self)->Result<()>{
