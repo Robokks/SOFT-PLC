@@ -1,0 +1,3 @@
+[workspace]
+members = ["rust/plc-core"]
+resolver = "2"

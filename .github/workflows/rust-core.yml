@@ -1,0 +1,19 @@
+name: Rust PLC core
+on:
+  push:
+    branches: ['rust/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo +stable test --workspace
+      - run: cargo +stable build --workspace --release
