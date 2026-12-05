@@ -6,15 +6,15 @@ use std::collections::{HashMap,HashSet};
 pub enum Kind { Fb,Fc }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Section { Input,Output,Static,Temp }
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq)]
 pub struct Field {
     pub name:String,pub section:Section,pub initial:Value,
     pub offset:Option<u32>,pub bit:Option<u8>,
 }
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq)]
 pub struct Definition {pub name:String,pub kind:Kind,pub fields:Vec<Field>}
 #[derive(Clone,Debug)]
-pub struct Instance {pub definition:String,pub name:String,pub db:u32,ids:Vec<Option<TagId>>}
+pub struct Instance {pub definition:String,pub name:String,pub db:u32,ids:Vec<Option<TagId>>,schema:Definition}
 #[derive(Clone,Debug,Default)]
 pub struct Bindings {pub inputs:Vec<(String,Value)>,pub outputs:Vec<(String,TagId)>}
 pub struct Frame<'a>{definition:&'a Definition,values:Vec<Value>}
@@ -47,19 +47,28 @@ impl Definition {
                     Some(Address{area:Area::Db(db),offset,bit:f.bit}),f.initial.clone())?)
             }else{None};ids.push(id);
         }
-        *m=staged;Ok(Instance{definition:self.name.clone(),name:name.into(),db,ids})
+        *m=staged;Ok(Instance{definition:self.name.clone(),name:name.into(),db,ids,schema:self.clone()})
     }
     pub fn call(&self,m:&mut Memory,instance:Option<&Instance>,bindings:&Bindings,
         body:impl FnOnce(&mut Frame<'_>)->Result<()>)->Result<()>{
         self.validate()?;
         match (self.kind,instance){
-            (Kind::Fb,Some(i)) if i.definition==self.name&&i.ids.len()==self.fields.len()=>{},
+            (Kind::Fb,Some(i)) if i.definition==self.name&&i.schema==*self&&i.ids.len()==self.fields.len()=>{},
             (Kind::Fc,None)=>{},_=>return Err("block instance mismatch".into()),
         }
         let index:HashMap<&str,usize>=self.fields.iter().enumerate().map(|(i,f)|(f.name.as_str(),i)).collect();
         let mut values=Vec::with_capacity(self.fields.len());
         for (i,f) in self.fields.iter().enumerate(){
-            let v=if let Some(id)=instance.and_then(|x|x.ids[i]){m.read(id)?.clone()}else{f.initial.clone()};
+            let v=if let Some(inst)=instance{
+                if let Some(id)=inst.ids[i]{
+                    let offset=f.offset.ok_or("missing instance offset")?;
+                    if m.find(&format!("{}.{}",inst.name,f.name))!=Some(id)||
+                       m.find_address(Address{area:Area::Db(inst.db),offset,bit:f.bit})!=Some(id){
+                        return Err("instance storage mismatch".into());
+                    }
+                    m.read(id)?.clone()
+                }else{f.initial.clone()}
+            }else{f.initial.clone()};
             if !compatible(&f.initial,&v){return Err("instance field type mismatch".into());}
             values.push(v);
         }
