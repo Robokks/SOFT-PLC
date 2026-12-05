@@ -4,3 +4,4 @@ pub mod runtime;
 pub mod scheduler;
 pub mod blocks;
 pub mod instructions;
+pub mod operations;
