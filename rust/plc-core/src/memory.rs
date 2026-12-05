@@ -21,7 +21,7 @@ pub enum Area { Input, Output, Marker, Db(u32), Local }
 pub struct Address { pub area:Area, pub offset:u32, pub bit:Option<u8> }
 #[derive(Clone,Debug)]
 struct Tag { name:String, initial:Value, value:Value, area:Area, address:Option<Address> }
-#[derive(Default,Debug)]
+#[derive(Clone,Default,Debug)]
 pub struct Memory { tags:Vec<Tag>, names:HashMap<String,TagId>, addresses:HashMap<Address,TagId>, occupied:HashMap<(Area,u32),u8> }
 impl Memory {
     pub fn declare(&mut self,name:&str,area:Area,address:Option<Address>,initial:Value)->Result<TagId> {
@@ -44,6 +44,22 @@ impl Memory {
     pub fn write(&mut self,id:TagId,v:Value)->Result<()>{
         let t=self.tags.get_mut(id).ok_or("invalid tag")?;
         if !t.initial.compatible(&v){return Err("invalid typed write".into());}t.value=v;Ok(())
+    }
+    pub fn write_batch(&mut self, values:&[(TagId,Value)])->Result<()> {
+        for (id,v) in values {
+            let t=self.tags.get(*id).ok_or("invalid tag")?;
+            if !t.initial.compatible(v){return Err("invalid typed batch".into());}
+        }
+        for (id,v) in values {self.write(*id,v.clone())?;}
+        Ok(())
+    }
+    pub fn read_db(&self,db:u32,offset:u32,bit:Option<u8>)->Result<Value>{
+        let id=self.find_address(Address{area:Area::Db(db),offset,bit}).ok_or("undeclared DB address")?;
+        self.read(id).cloned()
+    }
+    pub fn write_db(&mut self,db:u32,offset:u32,bit:Option<u8>,value:Value)->Result<()>{
+        let id=self.find_address(Address{area:Area::Db(db),offset,bit}).ok_or("undeclared DB address")?;
+        self.write(id,value)
     }
     pub fn inputs(&mut self,values:&[(TagId,Value)])->Result<()>{
         for (id,v) in values{let t=self.tags.get(*id).ok_or("invalid tag")?;if t.area!=Area::Input||!t.initial.compatible(v){return Err("invalid input batch".into());}}
