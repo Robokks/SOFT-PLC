@@ -41,3 +41,27 @@ fn rejects_unknown_and_faults_on_budget_or_invalid_arithmetic(){
   let v=stl::compile(src,&m,100).unwrap();let mut rt=Runtime::new(m.clone(),v,VirtualIo,Duration::from_millis(10),Duration::from_secs(1)).unwrap();rt.start().unwrap();assert!(rt.run_once().is_err());assert_eq!(rt.state(),State::Fault);assert_eq!(rt.memory().read(rt.memory().find("Q").unwrap()).unwrap(),&Value::Bool(false));
  }
 }
+
+#[test]
+fn absolute_addresses_and_typed_arithmetic(){
+ use softplc_core::memory::Address;
+ let mut m=Memory::default();
+ let input=m.declare("Enable",Area::Input,Some(Address{area:Area::Input,offset:0,bit:Some(3)}),Value::Bool(true)).unwrap();
+ let output=m.declare("Motor",Area::Output,Some(Address{area:Area::Output,offset:2,bit:Some(1)}),Value::Bool(false)).unwrap();
+ let word=m.declare("Word",Area::Marker,Some(Address{area:Area::Marker,offset:10,bit:None}),Value::Int(7)).unwrap();
+ let result=m.declare("Result",Area::Db(2),Some(Address{area:Area::Db(2),offset:0,bit:None}),Value::DInt(0)).unwrap();
+ let real=m.declare("Real",Area::Db(2),Some(Address{area:Area::Db(2),offset:4,bit:None}),Value::Real(0.0)).unwrap();
+ let mut v=stl::compile("A I 0.3; = Q 2.1; L MW10; L INT#2; +I; ITD; T DB2.DBD0; DTR; SQR; T DB2.DBD4",&m,100).unwrap();
+ v.scan(&mut m).unwrap();assert_eq!(m.read(output).unwrap(),&Value::Bool(true));assert_eq!(m.read(word).unwrap(),&Value::Int(7));assert_eq!(m.read(result).unwrap(),&Value::DInt(9));assert_eq!(m.read(real).unwrap(),&Value::Real(81.0));
+ m.write(input,Value::Bool(false)).unwrap();v.scan(&mut m).unwrap();assert_eq!(m.read(output).unwrap(),&Value::Bool(false));
+ for src in ["A I0.8","L MD10","L DB2.DBW0","A I0.3; = I0.3","A \"I0.3\"; = Q2.1"]{assert!(stl::compile(src,&m,100).is_err(),"{src}");}
+}
+#[test]
+fn edge_memory_latches_and_condition_jumps(){
+ let mut m=Memory::default();for n in ["SetInput","ResetInput","PulseInput","EdgeMem","Pulse","FallMem","Fall","Latch","Q"]{m.declare(n,Area::Marker,None,Value::Bool(false)).unwrap();}
+ let mut v=stl::compile("A SetInput; S Latch; A ResetInput; R Latch; A PulseInput; FP EdgeMem; = Pulse; A PulseInput; FN FallMem; = Fall; L 8; L 8; -D; JZ zero; CLR; = Q; BE\nzero: SET; SAVE; JBI br; CLR; = Q; BE\nbr: SET; = Q",&m,200).unwrap();
+ for (s,r,p,l,rise,fall) in [(true,false,true,true,true,false),(false,false,true,true,false,false),(false,false,false,true,false,true),(false,true,true,false,true,false)]{
+  for (n,b) in [("SetInput",s),("ResetInput",r),("PulseInput",p)]{m.write(m.find(n).unwrap(),Value::Bool(b)).unwrap();}
+  v.scan(&mut m).unwrap();for (n,b) in [("Latch",l),("Pulse",rise),("Fall",fall),("Q",true)]{assert_eq!(m.read(m.find(n).unwrap()).unwrap(),&Value::Bool(b));}
+ }
+}

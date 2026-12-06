@@ -1,13 +1,13 @@
 //! Typed Siemens STL/AWL frontend, lowered to shared VM IR.
 //! Checked arithmetic rather than S7 wrapping/overflow continuation; not a CPU emulator.
-use crate::{memory::{Memory,Result,TagId,Value},operations::{self,Arithmetic,Compare,BitOp,Type,Rounding},vm::{Op,Vm,TimerKind,StatefulKind},st::FbKind};
+use crate::{memory::{Address,Area,Memory,Result,TagId,Value},operations::{self,Arithmetic,Compare,BitOp,Type,Rounding},vm::{Op,Vm,TimerKind,StatefulKind},st::FbKind};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
 pub enum Operand{Tag(TagId),Literal(usize),Rlo,Br,Status}
 #[derive(Clone,Copy,Debug)]
 pub enum Coil{Normal,Set,Reset}
 #[derive(Clone,Copy,Debug)]
-pub enum Unary{Abs,Square,Sqrt,Neg,Convert(Type,Rounding)}
+pub enum Unary{Abs,Square,Sqrt,Neg(Type),Convert(Type,Type,Rounding)}
 #[derive(Clone,Copy,Debug)]
 pub enum Condition{Rlo(bool),Br(bool),Zero(bool),Positive,Negative,Nonnegative,Nonpositive}
 #[derive(Clone,Copy,Debug)]
@@ -70,7 +70,7 @@ impl AwlState{
    AwlOp::Binary(op,t)=>{let (b,a)=self.pair(t)?;let v=operations::arithmetic(op,b,a)?;self.code(&v)?;self.a=Some(v);},
    AwlOp::Word(op,t)=>{let (b,a)=self.pair(Some(t))?;let v=operations::bitwise(op,b,a)?;self.code(&v)?;self.a=Some(v);},
    AwlOp::Unary(op)=>{
-    let a=self.accu()?;let v=match op{Unary::Abs=>operations::absolute(a)?,Unary::Square=>operations::arithmetic(Arithmetic::Mul,a,a)?,Unary::Sqrt=>operations::sqrt(a)?,Unary::Neg=>operations::arithmetic(Arithmetic::Sub,&a.zero(),a)?,Unary::Convert(t,r)=>operations::convert(a,t,r)?};
+    let a=self.accu()?;let v=match op{Unary::Abs=>operations::absolute(a)?,Unary::Square=>operations::arithmetic(Arithmetic::Mul,a,a)?,Unary::Sqrt=>operations::sqrt(a)?,Unary::Neg(t)=>{require_type(a,Some(t))?;operations::arithmetic(Arithmetic::Sub,&a.zero(),a)?},Unary::Convert(from,to,r)=>{require_type(a,Some(from))?;operations::convert(a,to,r)?}};
     self.code(&v)?;self.a=Some(v);
    },
    AwlOp::Comparison(op,t)=>{let (b,a)=self.pair(t)?;let cmp=operations::compare(op,b,a)?;let cc=if operations::compare(Compare::Lt,b,a)?{std::cmp::Ordering::Less}else if operations::compare(Compare::Gt,b,a)?{std::cmp::Ordering::Greater}else{std::cmp::Ordering::Equal};self.status.cc=Some(cc);self.status.rlo=cmp;self.status.fc=true;self.status.or=false;self.status.sta=true;self.status.group=false;self.status.group_true=false;},
@@ -88,6 +88,7 @@ impl AwlState{
     m.write(id,Value::Bool(out))?;self.status.end();self.status.sta=out;
    },
    AwlOp::Edge(id,falling)=>{
+    if !m.program_writable(id)?{return Err("read-only STL edge memory".into());}
     let before=bool_value(m.read(id)?)?;let now=self.status.result();m.write(id,Value::Bool(now))?;
     self.status.end();self.status.rlo=if falling{before&&!now}else{!before&&now};self.status.sta=true;self.status.fc=true;
    },
@@ -110,10 +111,34 @@ impl Builder<'_>{
  fn emit(&mut self,op:Op)->Result<usize>{if self.code.len()>=100_000{return Err("STL code limit".into());}let i=self.code.len();self.code.push(op);Ok(i)}
  fn awl(&mut self,op:AwlOp)->Result<usize>{self.emit(Op::Awl(op))}
  fn reg(&mut self,v:Value)->Result<usize>{if self.regs.len()>=100_000{return Err("STL register limit".into());}let i=self.regs.len();self.regs.push(v);Ok(i)}
- fn tag(&self,n:&str)->Result<TagId>{let n=n.trim().trim_matches('"');self.m.find(n).ok_or_else(||format!("unknown STL tag {n}"))}
+ fn resolve(&self,n:&str)->Option<TagId>{
+  let n=n.trim();
+  if let Some(id)=self.m.find(n.trim_matches('"')){return Some(id);}
+  // Quoted names must resolve symbolically; never reinterpret a missing symbol as an address.
+  if n.starts_with('"')||n.ends_with('"'){return None;}
+  let normalized:String=n.chars().filter(|c|!c.is_ascii_whitespace()).map(|c|c.to_ascii_uppercase()).collect();
+  let text=normalized.strip_prefix('%').unwrap_or(&normalized);
+  let (area,rest)=if let Some(db)=text.strip_prefix("DB"){
+   let (number,offset)=db.split_once('.')?;
+   (Area::Db(number.parse().ok()?),offset.strip_prefix("DB")?)
+  }else{
+   let area=match text.as_bytes().first()?{b'I'|b'E'=>Area::Input,b'Q'|b'A'=>Area::Output,b'M'=>Area::Marker,_=>return None};
+   (area,&text[1..])
+  };
+  let (offset,bit,width)=if let Some(v)=rest.strip_prefix('B'){(v.parse().ok()?,None,1)}
+   else if let Some(v)=rest.strip_prefix('W'){(v.parse().ok()?,None,2)}
+   else if let Some(v)=rest.strip_prefix('D'){(v.parse().ok()?,None,4)}
+   else{let (offset,bit)=rest.strip_prefix('X').unwrap_or(rest).split_once('.')?;let bit:u8=bit.parse().ok()?;if bit>7{return None;}(offset.parse().ok()?,Some(bit),1)};
+  let id=self.m.find_address(Address{area,offset,bit})?;
+  let v=self.m.read(id).ok()?;
+  if match (bit,width,v){
+   (Some(_),1,Value::Bool(_))|(None,1,Value::Byte(_))|(None,2,Value::Int(_))|(None,4,Value::DInt(_)|Value::Real(_))=>true,_=>false
+  }{Some(id)}else{None}
+ }
+ fn tag(&self,n:&str)->Result<TagId>{self.resolve(n).ok_or_else(||format!("unknown or mismatched STL tag {n}"))}
  fn operand(&mut self,s:&str)->Result<Operand>{
   let s=s.trim();match s.to_ascii_uppercase().as_str(){"RLO"=>return Ok(Operand::Rlo),"BR"=>return Ok(Operand::Br),"STW"=>return Ok(Operand::Status),_=>{}}
-  if let Some(id)=self.m.find(s.trim_matches('"')){return Ok(Operand::Tag(id));}
+  if let Some(id)=self.resolve(s){return Ok(Operand::Tag(id));}
   let u=s.to_ascii_uppercase();
   let v=if u=="TRUE"{Value::Bool(true)}else if u=="FALSE"{Value::Bool(false)}
    else if let Some(n)=u.strip_prefix("INT#"){Value::Int(n.parse().map_err(|_|"invalid INT literal")?)}
@@ -181,8 +206,8 @@ impl Builder<'_>{
    "NOT"=>{noarg()?;AwlOp::Invert},"SET"|"CLR"=>{noarg()?;AwlOp::SetRlo(mn=="SET")},"SAVE"=>{noarg()?;AwlOp::Save},
    "FP"|"FN"=>AwlOp::Edge(self.tag(arg)?,mn=="FN"),
    "TAK"=>{noarg()?;AwlOp::Swap},"PUSH"=>{noarg()?;AwlOp::Push},"POP"=>{noarg()?;AwlOp::Pop},
-   "ABS"|"SQR"|"SQRT"|"NEGI"|"NEGD"|"NEGR"=>{noarg()?;AwlOp::Unary(match mn.as_str(){"ABS"=>Unary::Abs,"SQR"=>Unary::Square,"SQRT"=>Unary::Sqrt,_=>Unary::Neg})},
-   "ITD"|"DTR"|"RND"|"TRUNC"=>{noarg()?;AwlOp::Unary(Unary::Convert(if mn=="DTR"{Type::Real}else{Type::DInt},if mn=="RND"{Rounding::NearestEven}else{Rounding::Truncate}))},
+   "ABS"|"SQR"|"SQRT"|"NEGI"|"NEGD"|"NEGR"=>{noarg()?;AwlOp::Unary(match mn.as_str(){"ABS"=>Unary::Abs,"SQR"=>Unary::Square,"SQRT"=>Unary::Sqrt,"NEGI"=>Unary::Neg(Type::Int),"NEGD"=>Unary::Neg(Type::DInt),_=>Unary::Neg(Type::Real)})},
+   "ITD"|"DTR"|"RND"|"TRUNC"=>{noarg()?;AwlOp::Unary(Unary::Convert(match mn.as_str(){"ITD"=>Type::Int,"DTR"=>Type::DInt,_=>Type::Real},if mn=="DTR"{Type::Real}else{Type::DInt},if mn=="RND"{Rounding::NearestEven}else{Rounding::Truncate}))},
    "AW"|"OW"|"XOW"|"AD"|"OD"|"XOD"=>{noarg()?;AwlOp::Word(logic(&mn),if mn.ends_with('W'){Type::Int}else{Type::DInt})},
    "JC"|"JCN"|"JU"|"JBI"|"JNBI"|"JZ"|"JN"|"JP"|"JM"|"JPZ"|"JMZ"=>{
     if self.depth!=0||arg.is_empty(){return Err("jump requires label outside branch".into());}
