@@ -55,7 +55,7 @@ impl FbKind {
         }
     }
 }
-struct Parser<'a>{tokens:Vec<Token>,pos:usize,memory:&'a Memory,code:Vec<Op>,regs:Vec<Value>,instances:std::collections::HashMap<String,Bound>}
+struct Parser<'a>{tokens:Vec<Token>,pos:usize,memory:&'a Memory,code:Vec<Op>,regs:Vec<Value>,instances:std::collections::HashMap<String,Bound>,loop_exits:Vec<Vec<usize>>}
 impl Parser<'_>{
     fn token(&self)->&Token{&self.tokens[self.pos]}
     fn take(&mut self)->Token{let t=self.token().clone();if t!=Token::End{self.pos+=1;}t}
@@ -148,10 +148,17 @@ impl Parser<'_>{
     }
     fn statements(&mut self,depth:usize)->Result<()>{
         if depth>64{return Err("ST statement nesting limit".into());}
-        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF")&&!self.word("END_WHILE"){
+        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF")&&!self.word("END_WHILE")&&!self.word("UNTIL")&&!self.word("END_REPEAT"){
             if self.symbol(";"){continue;}
             if self.eat_word("IF"){self.if_statement(depth+1)?;}
             else if self.eat_word("WHILE"){self.while_statement(depth+1)?;}
+            else if self.eat_word("REPEAT"){self.repeat_statement(depth+1)?;}
+            else if self.eat_word("EXIT"){
+                self.expect_symbol(";")?;
+                if self.loop_exits.is_empty(){return Err("EXIT outside loop".into());}
+                let jump=self.emit(Op::Jump{target:0})?;
+                self.loop_exits.last_mut().ok_or("EXIT outside loop")?.push(jump);
+            }
             else if self.eat_word("RUNG"){self.rung_statement()?;}
             else{
                 let Token::Word(name)=self.take() else{return Err("expected assignment or IF".into());};
@@ -209,11 +216,28 @@ impl Parser<'_>{
         let start=self.code.len();
         let cond=self.expr(1,0)?;self.expect_word("DO")?;
         let exit=self.emit(Op::JumpFalse{cond,target:0})?;
+        self.loop_exits.push(Vec::new());
         self.statements(depth)?;
         self.expect_word("END_WHILE")?;self.symbol(";");
         self.emit(Op::Jump{target:start})?;
         self.patch(exit,self.code.len())?;
+        self.finish_loop()
+    }
+    fn finish_loop(&mut self)->Result<()>{
+        let exits=self.loop_exits.pop().ok_or("internal loop stack error")?;
+        for i in exits{self.patch(i,self.code.len())?;}
         Ok(())
+    }
+    fn repeat_statement(&mut self,depth:usize)->Result<()>{
+        if depth>64{return Err("ST statement nesting limit".into());}
+        let start=self.code.len();
+        self.loop_exits.push(Vec::new());
+        self.statements(depth)?;
+        self.expect_word("UNTIL")?;
+        let cond=self.expr(1,0)?;
+        self.expect_word("END_REPEAT")?;self.symbol(";");
+        self.emit(Op::JumpFalse{cond,target:start})?;
+        self.finish_loop()
     }
     // Legacy C++ project RUNG syntax: evaluate once, apply coils in source order.
     fn rung_statement(&mut self)->Result<()>{
@@ -280,7 +304,7 @@ pub fn compile_with_instances(source:&str,memory:&Memory,budget:usize,definition
         };
         instances.insert(name.to_owned(),Bound{kind,index});
     }
-    let mut p=Parser{tokens:lex(source)?,pos:0,memory,code:Vec::new(),regs:Vec::new(),instances};
+    let mut p=Parser{tokens:lex(source)?,pos:0,memory,code:Vec::new(),regs:Vec::new(),instances,loop_exits:Vec::new()};
     p.statements(0)?;
     if p.token()!=&Token::End{return Err("unexpected ST block terminator".into());}
     p.emit(Op::Halt)?;
