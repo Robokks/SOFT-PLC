@@ -12,6 +12,11 @@ import time
 import urllib.request
 from asyncua import Client, ua
 
+# Windows CI can redirect stdout to CP1252. Keep diagnostics lossless
+# even on a console that cannot represent a PLC string's Unicode characters.
+for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(errors="backslashreplace")
+
 exe = pathlib.Path(sys.argv[1]).resolve()
 project = pathlib.Path(sys.argv[2]).resolve()
 def ports():
@@ -53,15 +58,15 @@ async def expect_value(node, name, expected, timeout=5.0):
     while True:
         if type(actual) is type(expected) and actual == expected:
             if first != expected or type(first) is not type(expected):
-                print(f"Tag={name!r}: initial={first!r} "
-                      f"({type(first).__name__}), published={actual!r} "
+                print(f"Tag={name!a}: initial={first!a} "
+                      f"({type(first).__name__}), published={actual!a} "
                       f"({type(actual).__name__})", flush=True)
             return actual
         if time.monotonic() >= deadline:
             raise AssertionError(
-                f"Tag={name!r}, expected={expected!r} "
-                f"({type(expected).__name__}), first={first!r} "
-                f"({type(first).__name__}), actual={actual!r} "
+                f"Tag={name!a}, expected={expected!a} "
+                f"({type(expected).__name__}), first={first!a} "
+                f"({type(first).__name__}), actual={actual!a} "
                 f"({type(actual).__name__})")
         await asyncio.sleep(0.02)
         actual = await node.read_value()
@@ -119,7 +124,7 @@ async def test():
                         await node("Text").set_value(value_only(
                             ua.Variant(message, ua.VariantType.String)))
                         actual = await expect_value(node("Text"), "Text", message)
-                        print(f"Text readback: {actual!r}, type={type(actual).__name__}, "
+                        print(f"Text readback: {actual!a}, type={type(actual).__name__}, "
                               f"UTF-8 bytes={len(actual.encode('utf-8'))}", flush=True)
                     data=json.loads(http(hmi,"/api/tags"))
                     tags={t["name"]:t for t in data["tags"]}
