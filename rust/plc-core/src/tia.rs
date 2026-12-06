@@ -174,7 +174,7 @@ fn parse_block(n:Node<'_,'_>,xml:&str,file:&str,kind:BlockKind)->Result<Block>{
 fn parse_tag(n:Node<'_,'_>)->Result<Variable>{
  let a=child(n,"AttributeList").ok_or("PLC tag has no AttributeList")?;
  let vendor_type=required(text(a,"DataTypeName"),"tag type")?;
- Ok(Variable{name:required(text(a,"Name"),"tag name")?,datatype:TiaType::parse(&vendor_type),vendor_type,section:"Global".into(),address:text(a,"LogicalAddress"),start_value:text(a,"StartValue"),remanence:None,informative:false,members:vec![]})
+ Ok(Variable{name:required(text(a,"Name"),"tag name")?,datatype:TiaType::parse(&vendor_type),vendor_type,section:"Global".into(),address:text(a,"LogicalAddress"),start_value:text(a,"StartValue"),remanence:text(a,"Remanence"),informative:false,members:vec![]})
 }
 fn decode_xml(b:&[u8])->Result<String>{
  if b.starts_with(&[0xff,0xfe])||b.starts_with(&[0xfe,0xff]){
@@ -247,7 +247,7 @@ impl TiaProject{
  /// do not receive invented absolute addresses or a Siemens optimized layout.
  pub fn load_memory(&self)->Result<Memory>{
   let mut m=Memory::default();
-  for t in &self.tags{let addr=t.address.as_deref().ok_or_else(||format!("tag {} has no logical address",t.name))?;let a=parse_address(addr,&t.datatype)?;m.declare(&t.name,a.area,Some(a),t.datatype.initial(t.start_value.as_deref())?).map_err(|e|format!("tag {}: {e}",t.name))?;}
+  for t in &self.tags{let addr=t.address.as_deref().ok_or_else(||format!("tag {} has no logical address",t.name))?;let a=parse_address(addr,&t.datatype)?;let id=m.declare(&t.name,a.area,Some(a),t.datatype.initial(t.start_value.as_deref())?).map_err(|e|format!("tag {}: {e}",t.name))?;if a.area==Area::Marker&&t.remanence.as_deref().is_some_and(|r|r.eq_ignore_ascii_case("Retain")){m.set_retain(id,true)?;}}
   for b in &self.blocks{if matches!(b.kind,BlockKind::GlobalDb|BlockKind::InstanceDb){self.declare_expanded(&mut m,&qualified(b),Area::Db(b.number),&b.variables,&b.namespace)?;}}
   Ok(m)
  }
@@ -318,18 +318,19 @@ impl TiaProject{
   if candidates.len()>1{return Err(format!("ambiguous aggregate type {ty}"));}Ok(candidates.pop())
  }
  fn declare_expanded(&self,m:&mut Memory,prefix:&str,area:Area,vars:&[Variable],namespace:&str)->Result<()>{
-  self.expand(m,prefix,area,vars,namespace,&mut vec![],&mut 0)
+  self.expand(m,prefix,area,vars,namespace,&mut vec![],&mut 0,false)
  }
- fn expand(&self,m:&mut Memory,prefix:&str,area:Area,vars:&[Variable],namespace:&str,stack:&mut Vec<String>,count:&mut usize)->Result<()>{
+ fn expand(&self,m:&mut Memory,prefix:&str,area:Area,vars:&[Variable],namespace:&str,stack:&mut Vec<String>,count:&mut usize,inherited_retain:bool)->Result<()>{
   if stack.len()>16{return Err("aggregate nesting limit".into());}
   for v in vars{
    if v.informative||v.datatype==TiaType::Void{continue;}
    *count+=1;if *count>100000{return Err("expanded member limit".into());}
    let n=format!("{prefix}.{}",v.name);
+   let retained=match v.remanence.as_deref(){Some(r) if r.eq_ignore_ascii_case("Retain")=>true,Some(r) if r.eq_ignore_ascii_case("NonRetain")=>false,_=>inherited_retain};
    if matches!(v.section.as_str(),"InOut"|"Constant"){return Err(format!("unsupported interface section {n}"));}
    if v.datatype==TiaType::Struct{
     if v.address.is_some()||v.start_value.is_some(){return Err("aggregate address/initializer unsupported".into());}
-    stack.push(n.clone());self.expand(m,&n,area,&v.members,namespace,stack,count)?;stack.pop();continue;
+    stack.push(n.clone());self.expand(m,&n,area,&v.members,namespace,stack,count,retained)?;stack.pop();continue;
    }
    if let TiaType::Unsupported(ty)=&v.datatype{
     let (key,mut members,is_fb)=self.type_members(ty,namespace)?.ok_or_else(||format!("unsupported aggregate {n}: {ty}"))?;
@@ -339,15 +340,17 @@ impl TiaProject{
     for override_field in &v.members{
      let f=members.iter_mut().find(|f|f.name==override_field.name).ok_or("unknown expanded member")?;
      if f.datatype!=override_field.datatype{return Err("expanded member type mismatch".into());}
+     if override_field.remanence.is_some(){f.remanence=override_field.remanence.clone();}
      if override_field.start_value.is_some(){f.start_value=override_field.start_value.clone();}
      if !override_field.members.is_empty(){f.members=override_field.members.clone();}
      if override_field.address.is_some(){f.address=override_field.address.clone();}
     }
-    stack.push(key);self.expand(m,&n,area,&members,namespace,stack,count)?;stack.pop();continue;
+    stack.push(key);self.expand(m,&n,area,&members,namespace,stack,count,retained)?;stack.pop();continue;
    }
    if !v.members.is_empty(){return Err(format!("unsupported aggregate {n}"));}
    let a=v.address.as_deref().map(|s|parse_address(s,&v.datatype)).transpose()?;
-   m.declare(&n,area,a,v.datatype.initial(v.start_value.as_deref()).map_err(|e|format!("{n}: {e}"))?)?;
+   let id=m.declare(&n,area,a,v.datatype.initial(v.start_value.as_deref()).map_err(|e|format!("{n}: {e}"))?)?;
+   if retained&&matches!(area,Area::Db(_))&&v.section!="Temp"{m.set_retain(id,true)?;}
   }Ok(())
  }
  fn multi_call(&self,parent:&Block,n:&Network,g:&FlgNet,local:&str,m:&Memory,budget:usize,stack:&mut Vec<String>,instances:&mut HashSet<String>,index:usize)->Result<Call>{

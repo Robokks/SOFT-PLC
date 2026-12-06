@@ -168,3 +168,28 @@ with tempfile.TemporaryDirectory() as d:
         assert destroy(h)==0
     assert destroy(h)<0
 print("Connected release ABI loopback smoke passed")
+
+# Verify restart persistence through the packaged native EXE and DLL.
+with tempfile.TemporaryDirectory() as d:
+    base=pathlib.Path(d)
+    p=json.loads(project.read_text(encoding="utf-8"))
+    p["retain_path"]=str(base/"retain")
+    p["tags"].append({"name":"SavedFlag","region":"Marker","db":1,"offset":None,"bit":None,"datatype":"BOOL","initial":"FALSE","retain":True})
+    p["obs"][0]["networks"][0]["source"]="SavedFlag := SavedFlag OR Start; Motor := SavedFlag;"
+    f=base/"retain-project.json";f.write_text(json.dumps(p),encoding="utf-8")
+    result=subprocess.run([str(exe),str(f),"--scans","1","--input","Start=TRUE"],check=True,capture_output=True,text=True,timeout=15)
+    data=json.loads(result.stdout)
+    assert data["tags"]["SavedFlag"] is True and data["diagnostics"]["retention"]["generation"]==1
+    h=U64();path=str(f).encode("utf-8")
+    assert create(path,len(path),C.byref(h))==0,text(err)
+    try:
+        assert read(h.value,"SavedFlag")==1 and read(h.value,"Start")==0 and read(h.value,"Motor")==0
+        assert json.loads(text(diag,h.value))["retention"]["restored_generation"]==1
+        assert start(h.value)==0 and scan(h.value)==0
+        assert read(h.value,"Motor")==1
+    finally:
+        assert destroy(h.value)==0
+    result=subprocess.run([str(exe),str(f),"--scans","1"],check=True,capture_output=True,text=True,timeout=15)
+    data=json.loads(result.stdout)
+    assert data["tags"]["SavedFlag"] is True and data["diagnostics"]["retention"]["generation"]==3
+print("Portable EXE/DLL retain restart smoke passed")

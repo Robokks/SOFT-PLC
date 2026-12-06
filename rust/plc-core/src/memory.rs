@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 pub type Result<T> = std::result::Result<T,String>;
 pub type TagId = usize;
-#[derive(Clone,Debug,PartialEq)]
+#[derive(Clone,Debug,PartialEq,serde::Serialize,serde::Deserialize)]
 pub enum Value { Bool(bool), SInt(i8), LInt(i64), ULInt(u64), Byte(u8), Int(i16), DInt(i32), Real(f32), LReal(f64), Time(i64), String(String) }
 impl Value {
     pub fn zero(&self)->Self {
@@ -39,12 +39,12 @@ impl Value {
         match self { Self::Bool(v)=>vec![u8::from(*v)],Self::Byte(v)=>vec![*v],Self::SInt(v)=>vec![*v as u8],Self::LInt(v)=>v.to_be_bytes().to_vec(),Self::ULInt(v)=>v.to_be_bytes().to_vec(),Self::Int(v)=>v.to_be_bytes().to_vec(),Self::DInt(v)=>v.to_be_bytes().to_vec(),Self::Real(v)=>v.to_be_bytes().to_vec(),Self::LReal(v)=>v.to_be_bytes().to_vec(),Self::Time(v)=>v.to_be_bytes().to_vec(),Self::String(v)=>{let mut b=vec![0;256];b[..v.len()].copy_from_slice(v.as_bytes());b} }
     }
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,serde::Serialize,serde::Deserialize)]
 pub enum Area { Input, Output, Marker, Db(u32), Local }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,serde::Serialize,serde::Deserialize)]
 pub struct Address { pub area:Area, pub offset:u32, pub bit:Option<u8> }
 #[derive(Clone,Debug)]
-struct Tag { name:String, initial:Value, value:Value, area:Area, address:Option<Address> }
+struct Tag { name:String, initial:Value, value:Value, area:Area, address:Option<Address>, retain:bool }
 #[derive(Clone,Default,Debug)]
 pub struct Memory { tags:Vec<Tag>, names:HashMap<String,TagId>, addresses:HashMap<Address,TagId>, occupied:HashMap<(Area,u32),u8> }
 impl Memory {
@@ -59,7 +59,7 @@ impl Memory {
             for i in a.offset..end{*self.occupied.entry((area,i)).or_default()|=mask;}
             self.addresses.insert(a,id);
         }
-        self.tags.push(Tag{name:name.into(),value:initial.clone(),initial,area,address});
+        self.tags.push(Tag{name:name.into(),value:initial.clone(),initial,area,address,retain:false});
         self.names.insert(name.into(),id);Ok(id)
     }
     /// Build-time symbolic scope for a compiled block. IDs are unchanged so
@@ -81,6 +81,19 @@ impl Memory {
     pub fn program_writable(&self,id:TagId)->Result<bool>{
         let t=self.tags.get(id).ok_or("invalid tag")?;
         Ok(t.area!=Area::Input&&t.name!="System.CycleTime")
+    }
+    /// Only marker and DB storage may survive a restart. Inputs, physical
+    /// outputs, local frames and runtime-owned cycle time never persist.
+    pub fn set_retain(&mut self,id:TagId,retain:bool)->Result<()>{
+        let t=self.tags.get_mut(id).ok_or("invalid retain tag")?;
+        if retain&&(!matches!(t.area,Area::Marker|Area::Db(_))||t.name=="System.CycleTime"){return Err("retain requires marker or DB storage".into());}
+        t.retain=retain;Ok(())
+    }
+    pub fn retained_count(&self)->usize{self.tags.iter().filter(|t|t.retain).count()}
+    pub(crate) fn retained_ids(&self)->Vec<TagId>{self.tags.iter().enumerate().filter_map(|(i,t)|t.retain.then_some(i)).collect()}
+    pub(crate) fn retain_schema(&self,ids:&[TagId])->Result<Vec<u8>>{
+        let entries:Vec<_>=ids.iter().map(|&id|{let t=&self.tags[id];(&t.name,t.area,t.address,&t.initial)}).collect();
+        serde_json::to_vec(&entries).map_err(|e|e.to_string())
     }
     pub fn has_db(&self,db:u32)->bool{self.tags.iter().any(|t|t.area==Area::Db(db))}
     pub fn find(&self,name:&str)->Option<TagId>{self.names.get(name).copied()}

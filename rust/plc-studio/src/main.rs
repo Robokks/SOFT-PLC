@@ -130,14 +130,14 @@ impl Studio{
      egui::ComboBox::from_id_salt("language").selected_text(format!("{:?}",b.language)).show_ui(ui,|ui|{for l in Lang::ALL{ui.selectable_value(&mut b.language,l,format!("{l:?}"));}});
     });
     ui.label("Renaming/deleting a block or pin may invalidate call bindings; Build reports errors. IL fields use MELSEC device names (e.g. M0, M1).");
-    if ui.button("+ Field").clicked()&&b.fields.len()<128{let n=(1..=10000).map(|i|format!("Pin{i}")).find(|n|!b.fields.iter().any(|f|f.name==*n)).unwrap_or_default();b.fields.push(BlockField{name:n,section:FieldSection::Input,datatype:"BOOL".into(),initial:"FALSE".into()});}
+    if ui.button("+ Field").clicked()&&b.fields.len()<128{let n=(1..=10000).map(|i|format!("Pin{i}")).find(|n|!b.fields.iter().any(|f|f.name==*n)).unwrap_or_default();b.fields.push(BlockField{name:n,section:FieldSection::Input,datatype:"BOOL".into(),initial:"FALSE".into(),retain:false});}
     let mut remove=None;
     egui::Grid::new("block_fields").striped(true).show(ui,|ui|{
-     for h in ["Field","Section","Type","Initial",""]{ui.strong(h);}ui.end_row();
+     for h in ["Field","Section","Type","Initial","Retain",""]{ui.strong(h);}ui.end_row();
      for(i,f)in b.fields.iter_mut().enumerate(){ui.push_id(i,|ui|{
       ui.text_edit_singleline(&mut f.name);
       egui::ComboBox::from_id_salt("section").selected_text(format!("{:?}",f.section)).show_ui(ui,|ui|{for k in [FieldSection::Input,FieldSection::Output,FieldSection::Static,FieldSection::Temp]{if k!=FieldSection::Static||b.kind==BlockKind::FB{ui.selectable_value(&mut f.section,k,format!("{k:?}"));}}});
-      ui.text_edit_singleline(&mut f.datatype);ui.text_edit_singleline(&mut f.initial);
+      ui.text_edit_singleline(&mut f.datatype);ui.text_edit_singleline(&mut f.initial);ui.add_enabled(b.kind==BlockKind::FB&&f.section!=FieldSection::Temp,egui::Checkbox::new(&mut f.retain,""));if b.kind==BlockKind::FC||f.section==FieldSection::Temp{f.retain=false;}
       if ui.small_button("Delete").clicked(){remove=Some(i);}ui.end_row();
      });}
     });if let Some(i)=remove{b.fields.remove(i);}
@@ -154,11 +154,12 @@ impl Studio{
   });self.dirty|=*b!=old;
  }
  fn tags(&mut self,ui:&mut egui::Ui){
+  ui.group(|ui|{ui.heading("Restart persistence");let mut on=self.project.retain_path.is_some();if ui.checkbox(&mut on,"Save retained values at every completed scan").changed(){self.project.retain_path=on.then(||"plc-retain".into());self.dirty=true;}if let Some(path)=&mut self.project.retain_path{ui.label("Checkpoint base path (existing parent directory; absolute path recommended)");self.dirty|=ui.text_edit_singleline(path).changed();ui.label("Synchronous disk writes count toward scan time and watchdog.");}ui.label("Additional retained symbolic tags or addresses (one per line, including imported DB members)");let mut names=self.project.retain_tags.join("\n");if ui.text_edit_multiline(&mut names).changed(){self.project.retain_tags=names.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();self.dirty=true;}});
   ui.heading("PLC tag definitions");ui.label("Blank offset = symbolic storage. DB number and explicit offsets are validated at Build.");
   if ui.button("+ Tag").clicked(){let name=format!("Tag_{}",self.project.tags.len()+1);self.project.tags.push(Tag::new(&name,Region::Marker));self.dirty=true;}
   let mut delete=None;
   egui::ScrollArea::both().show(ui,|ui|{egui::Grid::new("tag_defs").striped(true).show(ui,|ui|{
-   for x in ["Name","Area","DB","Offset","Bit","Type","Initial",""]{ui.strong(x);}ui.end_row();
+   for x in ["Name","Area","DB","Offset","Bit","Type","Initial","Retain",""]{ui.strong(x);}ui.end_row();
    for (i,t) in self.project.tags.iter_mut().enumerate(){ui.push_id(i,|ui|{
     self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(120.0)).changed();
     egui::ComboBox::from_id_salt("region").selected_text(format!("{:?}",t.region)).show_ui(ui,|ui|{for r in [Region::Input,Region::Output,Region::Marker,Region::DB,Region::Local]{self.dirty|=ui.selectable_value(&mut t.region,r,format!("{r:?}")).changed();}});
@@ -169,6 +170,7 @@ impl Studio{
     if let Some(b)=&mut t.bit{self.dirty|=ui.add(egui::DragValue::new(b).range(0..=7)).changed();}
     self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.datatype).desired_width(75.0)).changed();
     self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.initial).desired_width(80.0)).changed();
+    self.dirty|=ui.add_enabled(matches!(t.region,Region::Marker|Region::DB),egui::Checkbox::new(&mut t.retain,"")).changed();if !matches!(t.region,Region::Marker|Region::DB){t.retain=false;}
     if ui.small_button("Remove").clicked(){delete=Some(i);}ui.end_row();
    });}
   });});

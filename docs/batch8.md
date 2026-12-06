@@ -196,3 +196,55 @@ range rejection. Physical PLC/vendor-export commissioning remains required.
 References: Siemens Openness UDT namespace documentation:
 https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/functions-for-software-units/accessing-namespaces-for-udt
 Mitsubishi migration guide L08510ENG and GX Works3 operating manual SH081215ENG.
+
+## Item 5 — retained values and restart persistence
+
+Opt-in project fields: "retain_path": "/existing/directory/cpu-retain" (Windows
+use an escaped absolute path) and "retain_tags": ["%M0.0","DB5.Symbol"].
+Native tag and FB field definitions also accept "retain": true; default false
+for legacy files. Marker and DB storage only; I/Q, FC locals, FB TEMP and
+System.CycleTime cannot be retained. TIA explicit Remanence=Retain is applied
+to DB scalar members, including inherited aggregate qualifiers with explicit
+NonRetain override; explicit marker retain metadata is recognized. GX or
+other imported fields can be selected by symbolic name/address. No inference
+of unspecified hardware retain ranges. Global DB regions are retained at
+declared member granularity, not undeclared bytes. Studio Tags tab configures
+checkpoint base and selection; native FC/FB fields have retain checkboxes.
+Path is relative to working directory unless absolute. Existing parent
+directory required. A project with no enabled retain_path performs no disk I/O.
+Enabled retention requires at least one marked tag.
+
+All execution targets call the same Runtime::with_retention. It restores
+before startup OB execution. Every successful scan (including offline STEP)
+writes a new generation synchronously at scan end, after normal logic and
+I/O checks. Retention time is included in scan duration and watchdog.
+No coalescing, skipping or asynchronous queue. Faulted logic/IO scans do
+not checkpoint; persistence failure faults and masks outputs. A successful
+disk commit that exceeds the watchdog remains a valid generation even
+though CPU faults. Startup OBs may deliberately overwrite restored values.
+STOP never persists output state. RESET is warm with persistence enabled:
+restore last committed retained values, reset all other variables and
+VM/SFC internal state. Cold initialization requires STOP/destroy, archive
+both slots, then start with a fresh checkpoint base; no silent deletion.
+
+Two alternating slots (base.0 and base.1), exclusive OS advisory lock
+(base.lock, leave file in place), SHA-256 payload integrity, generation,
+project identity and typed memory schema, bounded 16 MiB record, atomic
+same-directory tempfile replacement after file sync_all; Unix directory
+sync_all after replacement. The previous slot is not modified. Startup picks
+newest valid generation, falls back if latest is truncated/corrupt, rejects
+both corrupt or checksum-valid mismatched project/schema. Missing both slots
+means fresh initial state. Project identity includes serialized project and
+import source file digest if enabled; don't modify imports during build.
+SHA-256 is corruption detection, not authentication against an attacker
+with disk write access. Keep directory access restricted. On Windows the
+replacement uses tempfile's platform implementation; directory flush is not
+implemented there. Power-loss guarantees depend on the filesystem, OS and
+storage honoring flushes; not a certified power-loss guarantee. Real power-cut
+tests on deployment hardware still needed. Per-scan writes may increase
+jitter, SSD wear and missed releases; measure before enabling on fast scans.
+Diagnostics JSON includes retain count, current/restored generation and
+fallback flag. No hidden VM timer/edge/counter state, SFC marking, physical
+outputs or temporary call frames are restored. Tests cover simulated restart,
+nonretain initial values, isolated FB static fields, corrupt slots, lock,
+schema/project mismatch, failed write/fault and actual release EXE/DLL restart.

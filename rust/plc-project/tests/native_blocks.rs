@@ -1,7 +1,7 @@
 use softplc_project::{Project,BlockDefinition,BlockKind,BlockField,FieldSection,NamedCall,Lang,Network,Tag,Region};
 use softplc_core::memory::Value;
 use serde_json::{json,Value as J};
-fn field(n:&str,s:FieldSection)->BlockField{BlockField{name:n.into(),section:s,datatype:"BOOL".into(),initial:"FALSE".into()}}
+fn field(n:&str,s:FieldSection)->BlockField{BlockField{name:n.into(),section:s,datatype:"BOOL".into(),initial:"FALSE".into(),retain:false}}
 fn body(l:Lang,a:&str,b:&str)->String{match l{
  Lang::LAD=>json!([{"branches":[[{"tag":a}]],"coils":[{"tag":b}]}]).to_string(),
  Lang::FBD=>json!([{"nodes":[{"id":"a","kind":"READ","tag":a},{"id":"b","kind":"WRITE","tag":b}],"wires":[{"from":{"node":"a","pin":"OUT"},"to":{"node":"b","pin":"IN"}}]}]).to_string(),

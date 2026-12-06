@@ -139,7 +139,7 @@ impl Connected{
    // Best-effort disabled exchange during orderly CLI shutdown.
    grace=grace.max(ms(l.period_ms.saturating_add(l.timeout_ms)).min(Duration::from_secs(2)));
   }
-  let cpu=Runtime::new(m,s,Links::new(scans)?,period,watchdog)?;
+  let cpu=project.attach_retention(Runtime::new(m,s,Links::new(scans)?,period,watchdog)?)?;
   let mut result=Self{cpu,endpoints:vec![],workers:vec![],monitors:vec![],grace};
   for (l,w) in config.links.iter().zip(links){
    result.monitors.push(w.clone());

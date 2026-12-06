@@ -12,15 +12,15 @@ impl Lang{pub const ALL:[Self;6]=[Self::ST,Self::LAD,Self::STL,Self::IL,Self::FB
 pub enum Region{Input,Output,Marker,DB,Local}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Tag{pub name:String,pub region:Region,pub db:u32,pub offset:Option<u32>,pub bit:Option<u8>,pub datatype:String,pub initial:String}
+pub struct Tag{pub name:String,pub region:Region,pub db:u32,pub offset:Option<u32>,pub bit:Option<u8>,pub datatype:String,pub initial:String,#[serde(default)]pub retain:bool}
 impl Tag{
- pub fn new(name:&str,region:Region)->Self{Self{name:name.into(),region,db:1,offset:None,bit:None,datatype:"BOOL".into(),initial:"FALSE".into()}}
+ pub fn new(name:&str,region:Region)->Self{Self{name:name.into(),region,db:1,offset:None,bit:None,datatype:"BOOL".into(),initial:"FALSE".into(),retain:false}}
  fn declare(&self,m:&mut Memory)->Result<()>{
   let area=match self.region{Region::Input=>Area::Input,Region::Output=>Area::Output,Region::Marker=>Area::Marker,Region::DB if self.db>0=>Area::Db(self.db),Region::Local=>Area::Local,_=>return Err("invalid DB number".into())};
   if self.offset.is_none()&&self.bit.is_some(){return Err("bit requires byte offset".into());}
   let address=self.offset.map(|offset|Address{area,offset,bit:self.bit});
   let v=TiaType::parse(&self.datatype).initial(Some(&self.initial))?;
-  m.declare(&self.name,area,address,v)?;Ok(())
+  let id=m.declare(&self.name,area,address,v)?;m.set_retain(id,self.retain)?;Ok(())
  }
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -47,8 +47,8 @@ pub struct Import{pub kind:ImportKind,pub path:String,pub selected:String,pub in
 pub struct ImportedOb{pub number:u32,pub kind:ObKind,pub period_ms:u64,pub priority:u8,pub watchdog_ms:u64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Project{pub version:u32,pub name:String,pub tags:Vec<Tag>,pub obs:Vec<Ob>,pub import:Option<Import>,#[serde(default)]pub blocks:Vec<BlockDefinition>}
-impl Default for Project{fn default()->Self{Self{version:1,name:"Motor interlock".into(),tags:vec![Tag::new("Start",Region::Input),Tag::new("Stop",Region::Input),Tag::new("Motor",Region::Output)],obs:vec![Ob::main()],import:None,blocks:vec![]}}}
+pub struct Project{pub version:u32,pub name:String,pub tags:Vec<Tag>,pub obs:Vec<Ob>,pub import:Option<Import>,#[serde(default)]pub blocks:Vec<BlockDefinition>,#[serde(default)]pub retain_path:Option<String>,#[serde(default)]pub retain_tags:Vec<String>}
+impl Default for Project{fn default()->Self{Self{version:1,name:"Motor interlock".into(),tags:vec![Tag::new("Start",Region::Input),Tag::new("Stop",Region::Input),Tag::new("Motor",Region::Output)],obs:vec![Ob::main()],import:None,blocks:vec![],retain_path:None,retain_tags:vec![]}}}
 pub fn read_limited(path:&Path)->Result<Vec<u8>>{let f=fs::File::open(path).map_err(|e|e.to_string())?;let mut b=Vec::new();f.take(MAX_FILE as u64+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>MAX_FILE{return Err("file size limit".into());}Ok(b)}
 impl Project{
  pub fn load(path:&Path)->Result<Self>{let p:Self=serde_json::from_slice(&read_limited(path)?).map_err(|e|e.to_string())?;p.validate()?;Ok(p)}
@@ -61,16 +61,29 @@ impl Project{
   if self.version!=1||self.name.trim().is_empty()||self.name.len()>128||self.tags.len()>10000||self.obs.len()>64{return Err("invalid project version or limits".into());}
   let mut total=0usize;for o in &self.obs{if o.networks.len()>128{return Err("network limit".into());}for n in &o.networks{total=total.checked_add(n.source.len()).ok_or("source limit")?;if n.name.is_empty()||n.name.len()>128||n.source.len()>1_000_000||total>4_000_000{return Err("network source limit".into());}}}
   blocks::validate(&self.blocks)?;
+  if self.retain_path.as_ref().is_some_and(|p|p.trim().is_empty()||p.len()>4096)||self.retain_tags.len()>10000{return Err("invalid retention configuration".into());}
   if self.import.is_some()&&!self.blocks.is_empty(){return Err("native blocks cannot be mixed with vendor import".into());}
   Ok(())
  }
  pub fn compile(&self)->Result<Cpu>{
-  let (m,s,period,watchdog)=self.compile_parts()?;Runtime::new(m,s,VirtualIo,period,watchdog)
+  let (m,s,period,watchdog)=self.compile_parts()?;self.attach_retention(Runtime::new(m,s,VirtualIo,period,watchdog)?)
+ }
+ /// Shared by offline and connected runtime targets. Path is explicit and
+ /// relative to process working directory; use an absolute path in service deployments.
+ pub fn attach_retention<P:softplc_core::runtime::Program,I:softplc_core::runtime::Io>(&self,cpu:Runtime<P,I>)->Result<Runtime<P,I>>{
+  let Some(path)=&self.retain_path else{return Ok(cpu);};
+  let mut identity=self.clone();identity.retain_path=None;
+  let mut data=serde_json::to_vec(&identity).map_err(|e|e.to_string())?;
+  if let Some(i)=&self.import{data.extend_from_slice(&softplc_core::retain::digest_file(Path::new(&i.path))?);}
+  cpu.with_retention(Path::new(path),softplc_core::retain::digest(&data))
+ }
+ fn mark_named_retention(&self,m:&mut Memory)->Result<()>{
+  let mut seen=HashSet::new();for name in &self.retain_tags{let id=m.resolve_tag(name).ok_or_else(||format!("unknown retained tag {name}"))?;if !seen.insert(id){return Err("duplicate retained tag selection".into());}m.set_retain(id,true)?;}Ok(())
  }
  /// Compile once, independently of the selected I/O adapter.
  pub fn compile_parts(&self)->Result<(Memory,Scheduler,Duration,Duration)>{
   self.validate()?;
-  if let Some(i)=&self.import{return i.compile_parts();}
+  if let Some(i)=&self.import{let(mut m,s,t,w)=i.compile_parts()?;self.mark_named_retention(&mut m)?;return Ok((m,s,t,w));}
   let mut m=Memory::default();for t in &self.tags{t.declare(&mut m).map_err(|e|format!("{}: {e}",t.name))?;}
   let scope=m.clone();let mut linker=blocks::Linker::new(&self.blocks,&mut m)?;
   let mut tasks=Vec::new();let mut tick=60_000;let mut watchdog=1;
@@ -80,7 +93,7 @@ impl Project{
    if kind!=Kind::Startup{tick=tick.min(ob.period_ms);}watchdog=watchdog.max(ob.watchdog_ms);
    tasks.push(Task::mixed(Config{ob:ob.number,kind,period:ms(ob.period_ms),priority:ob.priority,watchdog:ms(ob.watchdog_ms)},MixedProgram::new(calls)?));
   }
-  drop(linker);Ok((m,Scheduler::new(tasks)?,ms(tick),ms(watchdog)))
+  drop(linker);self.mark_named_retention(&mut m)?;Ok((m,Scheduler::new(tasks)?,ms(tick),ms(watchdog)))
  }
 }
 fn ms(n:u64)->Duration{Duration::from_millis(n)}

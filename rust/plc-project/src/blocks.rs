@@ -17,7 +17,7 @@ pub enum BlockKind{FC,FB}
 pub enum FieldSection{Input,Output,Static,Temp}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-pub struct BlockField{pub name:String,pub section:FieldSection,pub datatype:String,pub initial:String}
+pub struct BlockField{pub name:String,pub section:FieldSection,pub datatype:String,pub initial:String,#[serde(default)]pub retain:bool}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BlockDefinition{pub name:String,pub kind:BlockKind,pub language:Lang,pub fields:Vec<BlockField>,pub source:String}
@@ -44,6 +44,7 @@ pub fn validate(blocks:&[BlockDefinition])->Result<()>{
   let mut fields=HashSet::new();
   for f in &b.fields{
    if !identifier(&f.name)||!fields.insert(f.name.to_ascii_uppercase())||f.section==FieldSection::Static&&b.kind==BlockKind::FC{return Err(format!("invalid or duplicate field {}.{}",b.name,f.name));}
+   if f.retain&&(b.kind!=BlockKind::FB||f.section==FieldSection::Temp){return Err("retain requires persistent FB field".into());}
    initial(f).map_err(|e|format!("{}.{}: {e}",b.name,f.name))?;
    if b.language==Lang::IL{
     let d=softplc_core::mitsubishi_il::Device::parse(&f.name)?;
@@ -107,7 +108,7 @@ impl<'a> Linker<'a>{
    let v=initial(f)?;
    let area=if f.section==FieldSection::Temp||db.is_none(){Area::Local}else{Area::Db(db.unwrap())};
    let symbol=match area{Area::Db(d)=>format!("DB{d}.{}",f.name),_=>format!("__native.{path}.{}",f.name)};
-   let id=self.memory.declare(&symbol,area,None,v.clone())?;
+   let id=self.memory.declare(&symbol,area,None,v.clone())?;self.memory.set_retain(id,f.retain)?;
    if area==Area::Local{locals.push((id,v));}
    scoped.push((f.name.clone(),id,f.section==FieldSection::Input));
    match f.section{

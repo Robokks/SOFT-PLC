@@ -37,13 +37,20 @@ pub trait Program{
 pub trait Io{fn set_fault(&mut self,_:bool){} fn read_inputs(&mut self,m:&mut Memory)->Result<()>;fn write_outputs(&mut self,m:&Memory)->Result<()>;fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.write_outputs(m)}}
 pub struct VirtualIo;
 impl Io for VirtualIo{fn read_inputs(&mut self,_:&mut Memory)->Result<()>{Ok(())}fn write_outputs(&mut self,_:&Memory)->Result<()>{Ok(())}}
-pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,state:State,fault:Option<String>,period:Duration,watchdog:Duration,previous:Option<Instant>,previous_release:Option<Instant>,next:Option<Instant>}
+pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,state:State,fault:Option<String>,period:Duration,watchdog:Duration,previous:Option<Instant>,previous_release:Option<Instant>,next:Option<Instant>,retain:Option<crate::retain::Store>}
 impl<P:Program,I:Io> Runtime<P,I>{
     pub fn new(mut memory:Memory,program:P,io:I,period:Duration,watchdog:Duration)->Result<Self>{
         if period<Duration::from_millis(1)||period>Duration::from_secs(60)||watchdog<Duration::from_millis(1)||watchdog>Duration::from_secs(60){return Err("invalid timing".into());}
         if program.max_tick_period().is_some_and(|p|period>p){return Err("runtime tick exceeds shortest OB period".into());}
-        memory.zero_outputs();Ok(Self{memory,program,io,state:State::Stop,fault:None,period,watchdog,previous:None,previous_release:None,next:None,diagnostics:Diagnostics::default()})
+        memory.zero_outputs();Ok(Self{memory,program,io,state:State::Stop,fault:None,period,watchdog,previous:None,previous_release:None,next:None,retain:None,diagnostics:Diagnostics::default()})
     }
+    /// Attach persistence only to a newly constructed STOP runtime, before
+    /// startup OB execution or any scan. A failed restore leaves it unchanged.
+    pub fn with_retention(mut self,path:&std::path::Path,identity:[u8;32])->Result<Self>{
+        if self.state!=State::Stop||self.diagnostics.cycles!=0||self.retain.is_some(){return Err("retention requires fresh CPU".into());}
+        self.retain=Some(crate::retain::Store::open(path,identity,&mut self.memory)?);Ok(self)
+    }
+    pub fn retain_status(&self)->Option<crate::retain::Status>{self.retain.as_ref().map(|s|s.status())}
     pub fn state(&self)->State{self.state}
     pub fn memory(&self)->&Memory{&self.memory}
     pub fn program(&self)->&P{&self.program}
@@ -61,12 +68,12 @@ impl<P:Program,I:Io> Runtime<P,I>{
         self.state=State::Run;self.previous=None;self.previous_release=None;self.next=Some(Instant::now());Ok(())
     }
     pub fn stop(&mut self)->Result<()>{if self.state!=State::Fault{self.state=State::Stop;}self.previous=None;self.previous_release=None;self.next=None;self.safe().map_err(|e|self.fail(e))}
-    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.io.set_fault(false);self.fault=None;self.previous=None;self.previous_release=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
+    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Some(s)=&self.retain{if let Err(e)=s.restore_cached(&mut self.memory){return Err(self.fail(e));}}if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.io.set_fault(false);self.fault=None;self.previous=None;self.previous_release=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
     pub fn step(&mut self)->Result<()>{if self.state!=State::Stop{return Err("STOP required".into());}self.scan(false,Instant::now(),None)}
     pub fn run_once(&mut self)->Result<()>{if self.state!=State::Run{return Err("RUN required".into());}self.scan(true,Instant::now(),None)}
     fn scan(&mut self,publish:bool,t:Instant,release_delta:Option<Duration>)->Result<()>{
         let elapsed=self.previous.map_or(self.period,|p|t.duration_since(p));self.previous=if publish{Some(t)}else{None};
-        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}if publish{if let Some(dt)=release_delta{self.program.execute_paced(&mut self.memory,elapsed,dt)?;}else{self.program.execute(&mut self.memory,elapsed)?;}}else{self.program.step(&mut self.memory,elapsed)?;}if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}Ok(())})();
+        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}if publish{if let Some(dt)=release_delta{self.program.execute_paced(&mut self.memory,elapsed,dt)?;}else{self.program.execute(&mut self.memory,elapsed)?;}}else{self.program.step(&mut self.memory,elapsed)?;}if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}if let Some(s)=&mut self.retain{s.save(&self.memory)?;}if t.elapsed()>self.watchdog{return Err("retention/scan watchdog exceeded".into());}Ok(())})();
         self.diagnostics.scan_sample(t.elapsed(),self.period);r.map_err(|e|self.fail(e))
     }
     /// Nonblocking absolute-deadline scan. External event loops wait until

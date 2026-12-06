@@ -3,8 +3,8 @@ use softplc_studio::{project::{BlockDefinition,BlockKind,BlockField,FieldSection
 use serde_json::{Value as J,json};
 pub fn default_definition(name:String,kind:BlockKind)->BlockDefinition{
  BlockDefinition{name,kind,language:Lang::LAD,fields:vec![
- BlockField{name:"In".into(),section:FieldSection::Input,datatype:"BOOL".into(),initial:"FALSE".into()},
- BlockField{name:"Out".into(),section:FieldSection::Output,datatype:"BOOL".into(),initial:"FALSE".into()}],source:sample(Lang::LAD,"In","Out")}
+ BlockField{name:"In".into(),section:FieldSection::Input,datatype:"BOOL".into(),initial:"FALSE".into(),retain:false},
+ BlockField{name:"Out".into(),section:FieldSection::Output,datatype:"BOOL".into(),initial:"FALSE".into(),retain:false}],source:sample(Lang::LAD,"In","Out")}
 }
 pub fn sample(l:Lang,a:&str,b:&str)->String{match l{
  Lang::ST=>format!("{b} := {a};"),
@@ -14,7 +14,7 @@ pub fn sample(l:Lang,a:&str,b:&str)->String{match l{
  Lang::FBD=>json!([{"nodes":[{"id":"a","kind":"READ","tag":a},{"id":"b","kind":"WRITE","tag":b}],"wires":[{"from":{"node":"a","pin":"OUT"},"to":{"node":"b","pin":"IN"}}]}]).to_string(),
  Lang::SFC=>json!({"steps":[{"name":"Run","initial":true,"actions":[{"action":0,"qualifier":"N"}]}],"transitions":[],"actions":[{"name":"Copy","body":{"name":"CopyBody","language":"ST","source":format!("{b} := {a};")}}]}).to_string(),
 }}
-pub fn fields_as_tags(b:&BlockDefinition)->Vec<Tag>{b.fields.iter().map(|f|Tag{name:f.name.clone(),region:if f.section==FieldSection::Input{Region::Input}else if f.section==FieldSection::Output{Region::Output}else{Region::Local},db:1,offset:None,bit:None,datatype:f.datatype.clone(),initial:f.initial.clone()}).collect()}
+pub fn fields_as_tags(b:&BlockDefinition)->Vec<Tag>{b.fields.iter().map(|f|Tag{name:f.name.clone(),region:if f.section==FieldSection::Input{Region::Input}else if f.section==FieldSection::Output{Region::Output}else{Region::Local},db:1,offset:None,bit:None,datatype:f.datatype.clone(),initial:f.initial.clone(),retain:false}).collect()}
 pub fn new_call(b:&BlockDefinition)->NamedCall{
  NamedCall{block:b.name.clone(),instance_db:None,inputs:b.fields.iter().filter(|f|f.section==FieldSection::Input).map(|f|(f.name.clone(),String::new())).collect(),outputs:Default::default()}
 }

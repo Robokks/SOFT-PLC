@@ -8,7 +8,7 @@ pub fn value_json(v:&Value)->J{match v{
  Value::Bool(x)=>json!(x),Value::Byte(x)=>json!(x),Value::SInt(x)=>json!(x),Value::Int(x)=>json!(x),Value::DInt(x)=>json!(x),
  Value::LInt(x)=>json!(x),Value::ULInt(x)=>json!(x),Value::Real(x)=>json!(x),Value::LReal(x)=>json!(x),Value::Time(x)=>json!(x),Value::String(x)=>json!(x)
 }}
-pub fn diagnostics<P:Program,I:Io>(c:&Runtime<P,I>)->J{let d=c.diagnostics();json!({"state":state(c),"fault":c.fault(),"period_ms":c.period().as_millis() as u64,"cycles":d.cycles,"overruns":d.overruns,"missed_releases":d.missed_releases,"scan_min_ns":d.min.map(|x|x.as_nanos().min(u64::MAX as u128)as u64),"scan_mean_ns":d.average.as_nanos().min(u64::MAX as u128)as u64,"scan_max_ns":d.max.as_nanos().min(u64::MAX as u128)as u64,"jitter_max_ns":d.max_jitter.as_nanos().min(u64::MAX as u128)as u64})}
+pub fn diagnostics<P:Program,I:Io>(c:&Runtime<P,I>)->J{let d=c.diagnostics();json!({"state":state(c),"retention":c.retain_status(),"fault":c.fault(),"period_ms":c.period().as_millis() as u64,"cycles":d.cycles,"overruns":d.overruns,"missed_releases":d.missed_releases,"scan_min_ns":d.min.map(|x|x.as_nanos().min(u64::MAX as u128)as u64),"scan_mean_ns":d.average.as_nanos().min(u64::MAX as u128)as u64,"scan_max_ns":d.max.as_nanos().min(u64::MAX as u128)as u64,"jitter_max_ns":d.max_jitter.as_nanos().min(u64::MAX as u128)as u64})}
 pub fn snapshot<P:Program,I:Io>(c:&Runtime<P,I>)->J{
  let mut map=Map::new();
  for (name,value) in c.memory().snapshot(){map.insert(name,value_json(&value));}
