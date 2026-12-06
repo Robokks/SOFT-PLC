@@ -19,7 +19,7 @@ pub struct Instruction{pub step:Option<u32>,pub mnemonic:String,pub operands:Vec
 #[derive(Clone,Debug)]
 pub enum Network{St(String),Il(String),LadderXml(String),Listed(Vec<Instruction>),Unsupported(String)}
 #[derive(Clone,Debug)]
-pub struct Pou{pub name:String,pub kind:PouKind,pub variables:Vec<Variable>,pub networks:Vec<Network>}
+pub struct Pou{pub name:String,pub kind:PouKind,pub return_type:Option<TiaType>,pub variables:Vec<Variable>,pub networks:Vec<Network>}
 #[derive(Clone,Debug)]
 pub struct GxDevice{pub address:String,pub canonical:String,pub kind:DeviceKind,pub number:u16,pub datatype:TiaType}
 #[derive(Clone,Debug)]
@@ -95,7 +95,7 @@ fn il_map(source:&str,mut map:impl FnMut(&str)->Result<String>)->Result<String>{
  for raw in source.lines(){let line=raw.split("//").next().unwrap_or("").split(';').next().unwrap_or("").trim();if line.is_empty(){continue;}
   let line=if let Some((l,r))=line.split_once(':'){out.push_str(l);out.push_str(": ");r.trim()}else{line};
   let mut it=line.split(|c:char|c.is_ascii_whitespace()||c==',').filter(|s|!s.is_empty());
-  if let Some(mn)=it.next(){out.push_str(mn);for arg in it{out.push(' ');if matches!(key(mn).as_str(),"CJ"|"SCJ"|"MC"|"MCR")&&!device_like(arg){out.push_str(arg);}else{out.push_str(&map(arg)?);}}}
+  if let Some(mn)=it.next(){out.push_str(mn);for (index,arg) in it.enumerate(){out.push(' ');if matches!(key(mn).as_str(),"CJ"|"SCJ"|"MCR")||(key(mn)=="MC"&&index==0){out.push_str(arg);}else{out.push_str(&map(arg)?);}}}
   out.push('\n');
  }Ok(out)
 }
@@ -110,14 +110,14 @@ impl GxProject{
   for n in children(pous).filter(|n|local(*n)=="pou"){
    let name=attr(n,"name")?.to_owned();if !ident(&name){return Err("invalid POU name".into());}
    let kind=match attr(n,"pouType")?{"program"=>PouKind::Program,"function"=>PouKind::Function,"functionBlock"=>PouKind::FunctionBlock,_=>return Err("unsupported POU type".into())};
-   let mut variables=vec![];if let Some(interface)=child(n,"interface"){for sec in children(interface){variables.extend(vars(sec,local(sec))?);}}
+   let mut variables=vec![];let mut return_type=None;if let Some(interface)=child(n,"interface"){for sec in children(interface){if local(sec)=="returnType"{let t=children(sec).next().ok_or("missing return datatype")?;return_type=Some(if local(t)=="derived"{TiaType::Unsupported(t.attribute("name").unwrap_or("derived").into())}else{TiaType::parse(local(t))});}else{variables.extend(vars(sec,local(sec))?);}}}
    let mut networks=vec![];
    for body in children(n).filter(|n|local(*n)=="body"){for b in children(body){
     networks.push(match local(b){"ST"=>match text_body(b){Ok(s)=>Network::St(s),Err(_)=>Network::Unsupported(source[b.range()].into())},
      "IL"=>match text_body(b){Ok(s)=>Network::Il(s),Err(_)=>Network::Unsupported(source[b.range()].into())},
      "LD"=>Network::LadderXml(source[b.range()].into()),_=>Network::Unsupported(source[b.range()].into())});
    }}
-   p.programs.push(Pou{name,kind,variables,networks});
+   p.programs.push(Pou{name,kind,return_type,variables,networks});
   }
   if p.programs.is_empty(){return Err("no POUs in XML".into());}p.refresh()?;Ok(p)
  }
@@ -146,7 +146,7 @@ impl GxProject{
    }else{list.push(Instruction{step,mnemonic:mn.into(),operands:if op.is_empty(){vec![]}else{vec![op.into()]},statement:get(statement).into(),note:get(note).into(),pi:get(pi).into()});}
    if list.len()>ITEMS{return Err("instruction limit".into());}
   }
-  p.programs.push(Pou{name:name.into(),kind:PouKind::Program,variables:vec![],networks:vec![Network::Listed(list)]});p.refresh()?;Ok(p)
+  p.programs.push(Pou{name:name.into(),kind:PouKind::Program,return_type:None,variables:vec![],networks:vec![Network::Listed(list)]});p.refresh()?;Ok(p)
  }
  /// Add GX global label CSV with documented English headers; extra comment
  /// columns are metadata only. Unsupported types survive until strict load.
@@ -242,7 +242,7 @@ impl GxProject{
  fn lower_ladder(&self,p:&Pou,s:&str,m:&Memory)->Result<fbd::Network>{
   let doc=xml(s)?;let root=doc.root_element();
   let mut nodes=Vec::new();let mut wires=Vec::new();let mut outputs=HashMap::<String,String>::new();let mut ids=HashSet::new();
-  let mut pending=Vec::<(String,Vec<String>,String)>::new();let mut right=Vec::new();
+  let mut pending=Vec::<(String,Vec<String>,String)>::new();let mut right=Vec::new();let mut reads=HashSet::new();let mut writes=HashSet::new();
   fn pin(n:&str,p:&str)->fbd::Pin{fbd::Pin{node:n.into(),pin:p.into()}}
   fn wire(a:&str,b:&str,p:&str)->fbd::Wire{fbd::Wire{from:pin(a,"OUT"),to:pin(b,p)}}
   fn add(nodes:&mut Vec<fbd::Node>,kind:fbd::Kind)->String{let id=format!("n{}",nodes.len());nodes.push(fbd::Node{id:id.clone(),kind});id}
@@ -259,17 +259,17 @@ impl GxProject{
     "contact"|"coil"=>{
      if children(n).any(|c|!matches!(local(c),"position"|"connectionPointIn"|"connectionPointOut"|"variable"))||n.attribute("edge").is_some_and(|s|s!="none"){return Err("unsupported ladder contact/coil element".into());}
      let v=child(n,"variable").and_then(|x|x.text()).ok_or("missing ladder variable")?;
-     let tag=m.find(&self.resolve(p,v,m)?).ok_or("unknown ladder tag")?;
+     let resolved=self.resolve(p,v,m)?;let tag=m.find(&resolved).ok_or("unknown ladder tag")?;
      let neg=match n.attribute("negated").unwrap_or("false"){"true"|"1"=>true,"false"|"0"=>false,_=>return Err("invalid negation".into())};
      let storage=n.attribute("storage").unwrap_or("none");
      let src=incoming(n)?;
-     if local(n)=="contact"{if storage!="none"{return Err("unsupported contact storage".into());}let read=add(&mut nodes,fbd::Kind::Contact{tag,nc:neg});let and=add(&mut nodes,fbd::Kind::And);
+     if local(n)=="contact"{reads.insert(tag);if storage!="none"{return Err("unsupported contact storage".into());}let read=add(&mut nodes,fbd::Kind::Contact{tag,nc:neg});let and=add(&mut nodes,fbd::Kind::And);
       wires.push(wire(&read,&and,"IN2"));outputs.insert(id,and.clone());pending.push((and,src,"IN1".into()));
      }else{
       let mode=match(storage,neg){("none",false)=>fbd::Coil::Normal,("none",true)=>fbd::Coil::Negated,("set",false)=>fbd::Coil::Set,("reset",false)=>fbd::Coil::Reset,_=>return Err("unsupported coil mode".into())};
       // Timer/counter coils must use listed IL with a preset, not a BOOL write.
-      if device_like(v)&&matches!(device(v,&self.config)?.kind,DeviceKind::T|DeviceKind::C){return Err("timer/counter ladder coil requires listed IL preset".into());}
-      let coil=add(&mut nodes,fbd::Kind::Coil{tag,mode});pending.push((coil,src,"IN".into()));right.push(id);
+      if Device::parse(&resolved).is_ok_and(|d|matches!(d.kind,DeviceKind::T|DeviceKind::C)){return Err("timer/counter ladder coil requires listed IL preset".into());}
+      if !writes.insert(tag){return Err("duplicate coil destination".into());}let coil=add(&mut nodes,fbd::Kind::Coil{tag,mode});pending.push((coil,src,"IN".into()));right.push(id);
      }
     },
     "rightPowerRail"=>{for cp in children(n).filter(|c|local(*c)=="connectionPointIn"){for c in children(cp).filter(|c|local(*c)=="connection"){pending.push((String::new(),vec![attr(c,"refLocalId")?.into()],String::new()));}}},
@@ -284,6 +284,9 @@ impl GxProject{
    wires.push(wire(&from,&dst,&port));
   }
   if right.is_empty(){return Err("ladder has no output coil".into());}
+  // FBD graph reads are evaluated before stores. Multiple-coil feedback
+  // can require vendor rung-order semantics; do not guess that order.
+  if writes.len()>1&&reads.iter().any(|t|writes.contains(t)){return Err("multi-coil ladder feedback requires explicit rung boundaries".into());}
   Ok(fbd::Network{nodes,wires})
  }
 }

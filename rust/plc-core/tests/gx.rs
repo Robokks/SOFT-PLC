@@ -20,7 +20,7 @@ END</p></IL></body></pou>
 fn set(m:&mut Memory,n:&str,v:Value){m.write(m.find(n).unwrap(),v).unwrap();}
 fn get(m:&Memory,n:&str)->Value{m.read(m.find(n).unwrap()).unwrap().clone()}
 #[test]fn xml_extracts_pous_types_devices_and_bodies(){
- let p=GxProject::from_xml(XML,cfg()).unwrap();assert_eq!(p.name.as_deref(),Some("GX_Example"));assert_eq!(p.programs.len(),5);assert_eq!(p.program("F").unwrap().kind,PouKind::Function);assert_eq!(p.program("FB").unwrap().kind,PouKind::FunctionBlock);
+ let p=GxProject::from_xml(XML,cfg()).unwrap();assert_eq!(p.name.as_deref(),Some("GX_Example"));assert_eq!(p.programs.len(),5);assert_eq!(p.program("F").unwrap().kind,PouKind::Function);assert_eq!(p.program("F").unwrap().return_type,Some(TiaType::Int));assert_eq!(p.program("FB").unwrap().kind,PouKind::FunctionBlock);
  assert_eq!(p.program("Main").unwrap().variables[1].datatype,TiaType::Int);assert!(matches!(&p.program("Ladder").unwrap().networks[0],Network::LadderXml(_)));
  let x=p.devices.iter().find(|d|d.address=="X10").unwrap();assert_eq!(x.number,16);assert_eq!(x.canonical,"X20");assert_eq!(x.datatype,TiaType::Bool);
  assert!(p.devices.iter().any(|d|d.address=="D0"&&d.datatype==TiaType::Int));
@@ -69,4 +69,23 @@ fn csv()->String{concat!("\"Demo\"\r\n","\"PLC Information:\"\t\"FX3U\"\r\n","\"
 #[test]fn octal_and_hex_are_distinct(){
  let a=GxProject::from_xml(XML,Config::new(XyRadix::Octal)).unwrap();let b=GxProject::from_xml(XML,cfg()).unwrap();
  assert_eq!(a.devices.iter().find(|d|d.address=="X10").unwrap().number,8);assert_eq!(b.devices.iter().find(|d|d.address=="X10").unwrap().number,16);
+}
+
+#[test]fn jump_label_named_like_device_is_not_rebased(){
+ let x=r#"<project><types><pous><pou name="Jump" pouType="program"><body><IL>LD X10
+CJ X11
+LD X10
+OUT Y10
+X11: LD X10
+OUT Y11
+END</IL></body></pou></pous></types></project>"#;
+ let p=GxProject::from_xml(x,cfg()).unwrap();let mut m=p.load_memory().unwrap();set(&mut m,"X20",Value::Bool(true));let mut v=p.compile_program("Jump",&m,100).unwrap();v.execute(&mut m,Duration::from_millis(10)).unwrap();
+ assert_eq!(get(&m,"Y20"),Value::Bool(false));assert_eq!(get(&m,"Y21"),Value::Bool(true));
+}
+#[test]fn refuses_multi_coil_feedback_and_timer_alias_coil(){
+ let more=r#"<contact localId="6"><connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/><variable>Y11</variable></contact><coil localId="7"><connectionPointIn><connection refLocalId="6"/></connectionPointIn><connectionPointOut/><variable>Y12</variable></coil>"#;
+ let x=XML.replace("<rightPowerRail localId=\"5\">",&format!("{more}<rightPowerRail localId=\"5\">"));
+ let p=GxProject::from_xml(&x,cfg()).unwrap();let m=p.load_memory().unwrap();assert!(p.compile_program("Ladder",&m,100).is_err());
+ let x=XML.replace("<pou name=\"Ladder\" pouType=\"program\">","<pou name=\"Ladder\" pouType=\"program\"><interface><localVars><variable name=\"TimerDone\" address=\"T0\"><type><BOOL/></type></variable></localVars></interface>").replace("<variable>Y11</variable>","<variable>TimerDone</variable>");
+ let p=GxProject::from_xml(&x,cfg()).unwrap();let m=p.load_memory().unwrap();assert!(p.compile_program("Ladder",&m,100).is_err());
 }

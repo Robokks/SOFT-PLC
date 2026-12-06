@@ -235,3 +235,5 @@ continuation reject. Unsupported network bodies retained. Not a native
 FB instance creation or task schedule; IEC XML fixtures are synthetic.
 Refs: Mitsubishi GX Works2 simple project operating manual section 6.16,
 GX Works3 operating manual section 6.3 and IEC61131-10 XML import section.
+
+GX follow-up: extract function return-type metadata; preserve jump labels even when they resemble hex devices, reject direct/aliased T/C graphical coils without presets, duplicate graphical coil destinations and ambiguous multi-coil feedback requiring rung ordering. Two additional regression cases cover these boundaries.
