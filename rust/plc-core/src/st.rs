@@ -25,7 +25,7 @@ fn lex(source:&str)->Result<Vec<Token>>{
             Token::Number(source[start..i].into())
         }else{
             let mut found=None;
-            for s in [":=","=>",",","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
+            for s in [":=","=>",",",":","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
                 if b[i..].starts_with(s.as_bytes()){found=Some(s);break;}
             }
             let s=found.ok_or_else(||format!("unsupported ST character at byte {i}"))?;
@@ -148,11 +148,13 @@ impl Parser<'_>{
     }
     fn statements(&mut self,depth:usize)->Result<()>{
         if depth>64{return Err("ST statement nesting limit".into());}
-        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF")&&!self.word("END_WHILE")&&!self.word("UNTIL")&&!self.word("END_REPEAT"){
+        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF")&&!self.word("END_WHILE")&&!self.word("UNTIL")&&!self.word("END_REPEAT")&&!self.word("END_FOR")&&!self.word("END_CASE")&&!matches!(self.token(),Token::Number(_)|Token::Symbol("-")){
             if self.symbol(";"){continue;}
             if self.eat_word("IF"){self.if_statement(depth+1)?;}
             else if self.eat_word("WHILE"){self.while_statement(depth+1)?;}
             else if self.eat_word("REPEAT"){self.repeat_statement(depth+1)?;}
+            else if self.eat_word("FOR"){self.for_statement(depth+1)?;}
+            else if self.eat_word("CASE"){self.case_statement(depth+1)?;}
             else if self.eat_word("EXIT"){
                 self.expect_symbol(";")?;
                 if self.loop_exits.is_empty(){return Err("EXIT outside loop".into());}
@@ -238,6 +240,84 @@ impl Parser<'_>{
         self.expect_word("END_REPEAT")?;self.symbol(";");
         self.emit(Op::JumpFalse{cond,target:start})?;
         self.finish_loop()
+    }
+    fn signed_dint(&mut self)->Result<i32>{
+        let negative=self.symbol("-");
+        let Token::Number(n)=self.take() else{return Err("expected integral DINT literal".into());};
+        let n=if negative{format!("-{n}")}else{n};
+        n.parse::<i32>().map_err(|_|"invalid DINT literal".into())
+    }
+    // Bounds evaluated once, step is an explicit nonzero signed DINT constant.
+    // A checked increment that cannot be represented faults, never wraps.
+    fn for_statement(&mut self,depth:usize)->Result<()>{
+        if depth>64{return Err("ST statement nesting limit".into());}
+        let Token::Word(name)=self.take() else{return Err("expected FOR control tag".into());};
+        let tag=self.memory.find(&name).ok_or("unknown FOR control tag")?;
+        if !matches!(self.memory.read(tag)?,Value::DInt(_))||!self.memory.program_writable(tag)?{
+            return Err("FOR requires writable DINT control tag".into());
+        }
+        self.expect_symbol(":=")?;
+        let first=self.expr(1,0)?;
+        self.expect_word("TO")?;
+        let last=self.expr(1,0)?;
+        let step=if self.eat_word("BY"){self.signed_dint()?}else{1};
+        if step==0{return Err("FOR step cannot be zero".into());}
+        self.expect_word("DO")?;
+        self.emit(Op::Store{tag,src:first})?;
+        let step_reg=self.reg(Value::DInt(step))?;
+        let current=self.reg(Value::DInt(0))?;
+        let next=self.reg(Value::DInt(0))?;
+        let cond=self.reg(Value::Bool(false))?;
+        let head=self.code.len();
+        self.emit(Op::Load{dst:current,tag})?;
+        self.emit(Op::Compare{dst:cond,a:current,b:last,op:if step>0{Compare::Le}else{Compare::Ge}})?;
+        let exit=self.emit(Op::JumpFalse{cond,target:0})?;
+        self.loop_exits.push(Vec::new());
+        let body=self.code.len();
+        self.statements(depth)?;
+        self.expect_word("END_FOR")?;self.symbol(";");
+        if self.code[body..].iter().any(|op|matches!(op,Op::Store{tag:t,..} if *t==tag)){
+            return Err("FOR body cannot write control tag".into());
+        }
+        self.emit(Op::Arithmetic{dst:next,a:current,b:step_reg,op:Arithmetic::Add})?;
+        self.emit(Op::Store{tag,src:next})?;
+        self.emit(Op::Jump{target:head})?;
+        self.patch(exit,self.code.len())?;
+        self.finish_loop()
+    }
+    // Integer selector evaluated once. Disjoint literal labels; no fallthrough.
+    fn case_statement(&mut self,depth:usize)->Result<()>{
+        if depth>64{return Err("ST statement nesting limit".into());}
+        let selector=self.expr(1,0)?;
+        if !matches!(self.regs[selector],Value::DInt(_)){return Err("CASE requires DINT selector".into());}
+        self.expect_word("OF")?;
+        let mut labels=std::collections::HashSet::new();
+        let mut ends=Vec::new();
+        while matches!(self.token(),Token::Number(_)|Token::Symbol("-")){
+            let mut cond=None;
+            loop{
+                let label=self.signed_dint()?;
+                if !labels.insert(label){return Err("duplicate CASE label".into());}
+                let b=self.reg(Value::DInt(label))?;
+                let eq=self.reg(Value::Bool(false))?;
+                self.emit(Op::Compare{dst:eq,a:selector,b,op:Compare::Eq})?;
+                cond=Some(if let Some(a)=cond{
+                    let dst=self.reg(Value::Bool(false))?;
+                    self.emit(Op::Bits{dst,a,b:eq,op:BitOp::Or})?;dst
+                }else{eq});
+                if !self.symbol(","){break;}
+            }
+            self.expect_symbol(":")?;
+            let skip=self.emit(Op::JumpFalse{cond:cond.ok_or("missing CASE label")?,target:0})?;
+            self.statements(depth)?;
+            ends.push(self.emit(Op::Jump{target:0})?);
+            self.patch(skip,self.code.len())?;
+        }
+        if labels.is_empty(){return Err("CASE needs at least one label".into());}
+        if self.eat_word("ELSE"){self.statements(depth)?;}
+        self.expect_word("END_CASE")?;self.symbol(";");
+        for i in ends{self.patch(i,self.code.len())?;}
+        Ok(())
     }
     // Legacy C++ project RUNG syntax: evaluate once, apply coils in source order.
     fn rung_statement(&mut self)->Result<()>{
