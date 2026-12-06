@@ -45,3 +45,29 @@ fn native_rtu_slave_on_os_pty(){
  assert_eq!(client.request(1,&[5,0,0,255,0],Instant::now()+Duration::from_secs(2)).unwrap(),vec![5,0,0,255,0]);
  scan.read_inputs(&mut m).unwrap();assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(true));
 }
+
+#[test]fn malformed_pdus_and_seeded_fuzz_remain_bounded(){
+ let (mut m,mut scan,mut s)=setup();
+ for p in [&[][..],&[16,0,10,0,2,4,0,0,0],&[15,0,0,0,0,0],&[3,255,255,0,2],&[5,0,0,1,0],&[6,0,10,0,1]]{
+  let r=s.pdu(1,p);assert_eq!(r.len(),2);assert_ne!(r[0]&128,0);
+ }
+ assert_eq!(s.pdu(1,&vec![1;254]),vec![129,3]);
+ scan.read_inputs(&mut m).unwrap();assert_eq!(m.read(m.find("N").unwrap()).unwrap(),&Value::DInt(0));
+ let seeds=[vec![1,0,0,0,2],vec![5,0,0,255,0],vec![15,0,0,0,2,1,3],vec![16,0,10,0,2,4,0,0,0,42]];
+ let mut rng=0xabcde987_u64;let mut next=||{rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;rng};
+ for i in 0..20_000{
+  let mut p=if i%2==0{seeds[i%seeds.len()].clone()}else{vec![0;(next()%300)as usize]};
+  if !p.is_empty(){for _ in 0..1+next()%5{let j=next()as usize%p.len();p[j]=next()as u8;}}
+  if i%5==0{p.truncate(next()as usize%(p.len()+1));}
+  let r=s.pdu(1,&p);assert!((2..=253).contains(&r.len()));
+  let mut frame=vec![1];frame.extend(&p);frame.extend(modbus::crc16(&frame).to_le_bytes());if let Some(r)=s.rtu(&frame){assert!((4..=256).contains(&r.len()));}
+ }
+ assert_eq!(s.pdu(1,&[3,0,10,0,2]).len(),6);
+}
+#[test]fn oversized_mbap_closed_and_next_client_works(){
+ use std::{net::TcpStream,io::{Read,Write}};
+ let(_,_,s)=setup();let server=TcpServer::bind("127.0.0.1:0".parse().unwrap(),s,2,Duration::from_millis(300)).unwrap();
+ let mut stream=TcpStream::connect(server.address()).unwrap();stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+ stream.write_all(&[0,1,0,0,255,255,1]).unwrap();let mut b=[0;1];assert!(!matches!(stream.read(&mut b),Ok(n) if n>0));drop(stream);
+ let mut client=modbus::Tcp::new(server.address());assert_eq!(client.request(1,&[4,0,20,0,1],Instant::now()+Duration::from_secs(2)).unwrap(),vec![4,2,0,77]);
+}

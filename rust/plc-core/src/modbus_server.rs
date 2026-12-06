@@ -49,6 +49,7 @@ impl Slave{
   Ok(self.sessions.entry(peer).or_insert_with(||Session{ack:0,stage:BTreeMap::new(),latch:None,at:Instant::now()}))
  }
  fn execute(&mut self,peer:u64,p:&[u8])->Mb<Vec<u8>>{
+  if p.is_empty()||p.len()>253{return Err(3);}
   self.maintain().map_err(|_|4u8)?;
   let f=*p.first().ok_or(3u8)?;
   if matches!(f,1..=4){

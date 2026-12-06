@@ -7,9 +7,35 @@ pub const MAX_UDP:usize=1200;
 pub(crate) fn remaining(d:Instant)->Result<Duration>{let t=d.saturating_duration_since(Instant::now());if t.is_zero(){Err("I/O deadline".into())}else{Ok(t)}}
 pub(crate) fn parse(b:&[u8])->Result<J>{
  if b.is_empty()||b.len()>MAX_FRAME{return Err("invalid JSON frame length".into());}
- // serde_json bounds nesting and rejects nonfinite numeric tokens.
- let v:J=serde_json::from_slice(b).map_err(|e|e.to_string())?;
+ // serde_json enforces recursion/number bounds; the visitor rejects
+ // duplicate keys at every object level before any command is interpreted.
+ let mut de=serde_json::Deserializer::from_slice(b);
+ let Strict(v)=serde::Deserialize::deserialize(&mut de).map_err(|e|e.to_string())?;
+ de.end().map_err(|e|e.to_string())?;
  if !v.is_object(){return Err("expected JSON object".into());}Ok(v)
+}
+struct Strict(J);
+impl<'de> serde::Deserialize<'de> for Strict{
+ fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
+  use serde::de::{Visitor,MapAccess,SeqAccess,Error};
+  struct V;
+  impl<'de> Visitor<'de> for V{
+   type Value=Strict;
+   fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("JSON with unique object keys")}
+   fn visit_bool<E:Error>(self,v:bool)->std::result::Result<Strict,E>{Ok(Strict(J::Bool(v)))}
+   fn visit_i64<E:Error>(self,v:i64)->std::result::Result<Strict,E>{Ok(Strict(J::from(v)))}
+   fn visit_u64<E:Error>(self,v:u64)->std::result::Result<Strict,E>{Ok(Strict(J::from(v)))}
+   fn visit_f64<E:Error>(self,v:f64)->std::result::Result<Strict,E>{serde_json::Number::from_f64(v).map(|n|Strict(J::Number(n))).ok_or_else(||E::custom("nonfinite number"))}
+   fn visit_str<E:Error>(self,v:&str)->std::result::Result<Strict,E>{Ok(Strict(J::String(v.into())))}
+   fn visit_string<E:Error>(self,v:String)->std::result::Result<Strict,E>{Ok(Strict(J::String(v)))}
+   fn visit_unit<E:Error>(self)->std::result::Result<Strict,E>{Ok(Strict(J::Null))}
+   fn visit_none<E:Error>(self)->std::result::Result<Strict,E>{Ok(Strict(J::Null))}
+   fn visit_seq<A:SeqAccess<'de>>(self,mut a:A)->std::result::Result<Strict,A::Error>{let mut v=Vec::new();while let Some(Strict(x))=a.next_element()?{v.push(x);}Ok(Strict(J::Array(v)))}
+   fn visit_map<A:MapAccess<'de>>(self,mut a:A)->std::result::Result<Strict,A::Error>{
+    let mut m=Map::new();while let Some((k,Strict(v)))=a.next_entry::<String,Strict>()?{if m.insert(k,v).is_some(){return Err(A::Error::custom("duplicate JSON key"));}}Ok(Strict(J::Object(m)))
+   }
+  }d.deserialize_any(V)
+ }
 }
 pub(crate) fn bytes(v:&J,limit:usize)->Result<Vec<u8>>{let b=serde_json::to_vec(v).map_err(|e|e.to_string())?;if b.len()>limit{return Err("I/O frame too large".into());}Ok(b)}
 fn encode(v:&Value)->Result<J>{Ok(match v{Value::Bool(x)=>json!(x),Value::Byte(x)=>json!(x),Value::SInt(x)=>json!(x),Value::LInt(x)=>json!(x),Value::ULInt(x)=>json!(x),Value::String(x) if x.len()<=254&&!x.contains('\0')=>json!(x),Value::Int(x)=>json!(x),Value::DInt(x)=>json!(x),Value::Time(x)=>json!(x),Value::Real(x) if x.is_finite()=>json!(x),Value::LReal(x) if x.is_finite()=>json!(x),_=>return Err("unsupported I/O scalar".into())})}
@@ -86,6 +112,9 @@ impl Server{
   let mut changed=false;let policy=self.link.failure_policy();for (i,owner) in self.owners.iter_mut().enumerate(){if owner.as_ref().is_some_and(|(_,until)|*until<=now){*owner=None;if policy==Failure::Zero{self.values[i]=self.values[i].zero();}changed=true;}}if changed{match policy{Failure::Fault=>{let _=self.link.failed(self.epoch);},Failure::Zero|Failure::Hold=>{let _=self.link.publish(self.epoch,&self.values);}}}
  }
  pub fn exchange(&mut self,v:J,limit:usize)->Result<J>{
+  let object=v.as_object().ok_or("expected request object")?;
+  const FIELDS:[&str;6]=["version","session","seq","outputs_enabled","lease_ms","outputs"];
+  if object.len()!=FIELDS.len()||object.keys().any(|k|!FIELDS.contains(&k.as_str())){return Err("invalid request fields".into());}
   self.maintain();let id=v["session"].as_str().ok_or("missing session")?.to_owned();
   let seq=v["seq"].as_u64().filter(|x|*x>0).ok_or("invalid sequence")?;
   let enable=v["outputs_enabled"].as_bool().ok_or("missing enable")?;
@@ -136,5 +165,16 @@ impl Listener{
    match s.recv_from(&mut b){Ok((n,peer)) if n<=MAX_UDP=>{if let Ok(r)=parse(&b[..n]).and_then(|v|server.exchange(v,MAX_UDP)).and_then(|v|bytes(&v,MAX_UDP)){let _=s.send_to(&r,peer);}},Ok(_)=>{},Err(e) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)=>{},Err(_)=>break}
   }});
   Ok(Self{address,_worker:worker})
+ }
+}
+
+#[cfg(test)]
+mod strict_tests{
+ use super::*;
+ #[test]fn duplicate_and_oversize_rejection(){
+  for b in [br#"{"seq":1,"seq":2}"#.as_slice(),br#"{"outputs":{"x":1,"x":2}}"#.as_slice(),br#"{"x":1,"\u0078":2}"#.as_slice(),br#"{} {}"#.as_slice(),b"[]",b"\xff"]{assert!(parse(b).is_err());}
+  let mut b=b"{}".to_vec();b.resize(MAX_FRAME,b' ');assert!(parse(&b).is_ok());b.push(b' ');assert!(parse(&b).is_err());
+  let depth=format!("{{\"x\":{}0{}}}","[".repeat(256),"]".repeat(256));assert!(parse(depth.as_bytes()).is_err());
+  assert_eq!(parse(br#"{"x":[true,null,-1,18446744073709551615,1.5]}"#).unwrap()["x"][3].as_u64(),Some(u64::MAX));
  }
 }

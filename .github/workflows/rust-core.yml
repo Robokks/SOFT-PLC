@@ -32,6 +32,18 @@ jobs:
           name: scan-timing-${{ matrix.os }}
           path: scan-timing.csv
           if-no-files-found: error
+      - name: Release endurance checks
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +stable run --release -p softplc-core --example endurance -- --scans 100000 > endurance-accelerated.csv
+          cargo +stable run --release -p softplc-core --example endurance -- --seconds 5 --period-ms 10 > endurance-paced.csv
+          cat endurance-accelerated.csv endurance-paced.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: endurance-${{ matrix.os }}
+          path: endurance-*.csv
+          if-no-files-found: error
       - name: Native Studio GUI smoke (Linux)
         if: runner.os == 'Linux'
         run: timeout 30s xvfb-run -a -s '-screen 0 1280x1024x24' env LIBGL_ALWAYS_SOFTWARE=1 RUST_BACKTRACE=1 target/release/softplc-studio --smoke

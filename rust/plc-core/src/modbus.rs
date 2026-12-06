@@ -39,7 +39,23 @@ impl Transport for Tcp{
   })();if result.is_err(){self.stream=None;}let reply=result?;if let Err(e)=check_reply(pdu,&reply){if !(reply.len()==2&&reply[0]==(pdu[0]|128)){self.stream=None;}return Err(e);}Ok(reply)
  }
 }
-fn check_reply(pdu:&[u8],reply:&[u8])->Result<()>{if reply.first()==Some(&(pdu[0]|128))&&reply.len()==2{return Err(format!("Modbus exception {}",reply[1]));}if reply.first()!=pdu.first(){return Err("Modbus function mismatch".into());}Ok(())}
+pub(crate) fn check_reply(pdu:&[u8],reply:&[u8])->Result<()>{
+ let f=*pdu.first().ok_or("empty Modbus request")?;
+ if pdu.len()>253||reply.is_empty()||reply.len()>253{return Err("invalid Modbus PDU length".into());}
+ if reply[0]==(f|128)&&reply.len()==2{return Err(format!("Modbus exception {}",reply[1]));}
+ if reply[0]!=f{return Err("Modbus function mismatch".into());}
+ match f{
+  1..=4=>{
+   if pdu.len()!=5{return Err("invalid read request".into());}
+   let n=usize::from(u16::from_be_bytes([pdu[3],pdu[4]]));
+   if n==0||n>if f<=2{2000}else{125}{return Err("invalid read quantity".into());}
+   let bytes=if f<=2{n.div_ceil(8)}else{n*2};
+   if reply.len()!=bytes+2||usize::from(reply[1])!=bytes{return Err("invalid read response byte count".into());}
+  },
+  5|6|15|16=>{if pdu.len()<5||reply!=&pdu[..5]{return Err("invalid write acknowledgement".into());}},
+  _=>{}
+ }Ok(())
+}
 pub fn crc16(data:&[u8])->u16{let mut crc=0xffff;for b in data{crc^=u16::from(*b);for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xa001}else{crc>>1};}}crc}
 /// Serial adapter must implement bounded write/read of one complete RTU response.
 /// A single Rtu owns one adapter and serializes all unit transactions.
@@ -193,3 +209,19 @@ impl<T:Transport> Bus<T>{
 pub struct Worker{stop:Arc<AtomicBool>,handle:Option<JoinHandle<()>>}
 impl Worker{pub fn stop(mut self){self.stop.store(true,Ordering::Release);if let Some(h)=self.handle.take(){let _=h.join();}}}
 impl Drop for Worker{fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(h)=self.handle.take(){let _=h.join();}}}
+
+#[cfg(test)]
+mod parser_security{
+ use super::*;
+ #[test]fn strict_reply_shapes(){
+  for (req,reply) in [
+   (&[3,0,0,0,2][..],&[3,2,0,1][..]),(&[3,0,0,0,1],&[3,2,0,1,0]),(&[5,0,0,255,0],&[5,0,1,255,0]),(&[16,0,0,0,1,2,0,1],&[16,0,0,0,2]),(&[],&[])]{assert!(check_reply(req,reply).is_err());}
+  assert!(check_reply(&[3,0,0,0,1],&[3,2,0,42]).is_ok());
+  assert!(check_reply(&[5,0,0,255,0],&[5,0,0,255,0]).is_ok());
+ }
+ #[test]fn fuzz_response_parser(){
+  let mut state=0xcafe5731u64;
+  let mut next=||{state^=state<<13;state^=state>>7;state^=state<<17;state};
+  for i in 0..20_000{let mut b=vec![0;(next()%300)as usize];for x in &mut b{*x=next()as u8;}let req=[(i%16+1)as u8,0,0,0,1];let _=check_reply(&req,&b);}
+ }
+}
