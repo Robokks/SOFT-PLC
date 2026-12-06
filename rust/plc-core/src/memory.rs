@@ -59,6 +59,11 @@ impl Memory {
         self.tags.push(Tag{name:name.into(),value:initial.clone(),initial,area,address});
         self.names.insert(name.into(),id);Ok(id)
     }
+    /// PLC code cannot overwrite the input image or runtime-owned cycle time.
+    pub fn program_writable(&self,id:TagId)->Result<bool>{
+        let t=self.tags.get(id).ok_or("invalid tag")?;
+        Ok(t.area!=Area::Input&&t.name!="System.CycleTime")
+    }
     pub fn find(&self,name:&str)->Option<TagId>{self.names.get(name).copied()}
     pub fn find_address(&self,a:Address)->Option<TagId>{self.addresses.get(&a).copied()}
     pub fn read(&self,id:TagId)->Result<&Value>{self.tags.get(id).map(|t|&t.value).ok_or_else(||"invalid tag".into())}
