@@ -23,3 +23,5 @@ fn setup()->(Memory,softplc_core::exchange::ScanLink,Server){
  v["outputs_enabled"]=true.into();assert!(s.exchange(v.clone(),MAX_FRAME).is_err());
  v["session"]="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();v["outputs_enabled"]=false.into();assert!(s.exchange(v,MAX_FRAME).is_err());
 }
+
+#[test]fn actual_grpc_worker(){use softplc_core::grpc_io::{GrpcClient,GrpcServer};let(m,s,server)=setup();let l=GrpcServer::bind("127.0.0.1:0".parse().unwrap(),server,4).unwrap();roundtrip(GrpcClient::new(l.address).unwrap(),m,s);}

@@ -4,14 +4,14 @@ use serde_json::{Value as J,Map,json};
 use std::{collections::{BTreeMap,VecDeque,HashSet},io::{Read,Write},net::{SocketAddr,TcpListener,TcpStream,UdpSocket},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 pub const MAX_FRAME:usize=65536;
 pub const MAX_UDP:usize=1200;
-fn remaining(d:Instant)->Result<Duration>{let t=d.saturating_duration_since(Instant::now());if t.is_zero(){Err("I/O deadline".into())}else{Ok(t)}}
-fn parse(b:&[u8])->Result<J>{
+pub(crate) fn remaining(d:Instant)->Result<Duration>{let t=d.saturating_duration_since(Instant::now());if t.is_zero(){Err("I/O deadline".into())}else{Ok(t)}}
+pub(crate) fn parse(b:&[u8])->Result<J>{
  if b.is_empty()||b.len()>MAX_FRAME{return Err("invalid JSON frame length".into());}
  // serde_json bounds nesting and rejects nonfinite numeric tokens.
  let v:J=serde_json::from_slice(b).map_err(|e|e.to_string())?;
  if !v.is_object(){return Err("expected JSON object".into());}Ok(v)
 }
-fn bytes(v:&J,limit:usize)->Result<Vec<u8>>{let b=serde_json::to_vec(v).map_err(|e|e.to_string())?;if b.len()>limit{return Err("I/O frame too large".into());}Ok(b)}
+pub(crate) fn bytes(v:&J,limit:usize)->Result<Vec<u8>>{let b=serde_json::to_vec(v).map_err(|e|e.to_string())?;if b.len()>limit{return Err("I/O frame too large".into());}Ok(b)}
 fn encode(v:&Value)->Result<J>{Ok(match v{Value::Bool(x)=>json!(x),Value::Byte(x)=>json!(x),Value::Int(x)=>json!(x),Value::DInt(x)=>json!(x),Value::Time(x)=>json!(x),Value::Real(x) if x.is_finite()=>json!(x),Value::LReal(x) if x.is_finite()=>json!(x),_=>return Err("unsupported I/O scalar".into())})}
 fn decode(j:&J,ty:&Value)->Result<Value>{
  let n=||j.as_i64().ok_or("expected integer".to_string());let f=||j.as_f64().filter(|n|n.is_finite()).ok_or("expected finite number".to_string());

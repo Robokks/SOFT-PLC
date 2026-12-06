@@ -1,0 +1,6 @@
+syntax = "proto3";
+package softplc.io.v1;
+// Wire-equivalent to google.protobuf.BytesValue used by tools/io_exchange.proto.
+// The method path and protobuf field number/type are identical.
+message BytesValue { bytes value = 1; }
+service IO { rpc Exchange(BytesValue) returns (BytesValue); }
