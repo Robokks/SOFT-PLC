@@ -16,6 +16,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 subtle = "2.6"
 
 roxmltree = "0.20"
+csv = "1.3"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

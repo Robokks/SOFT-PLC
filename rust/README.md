@@ -211,3 +211,27 @@ periods remain caller-configured; compile_block is not a whole-project
 automatic executable loader. Tests are synthetic Openness-shaped exports,
 not private industrial project data. Reference: Siemens Openness export
 documentation (https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/export/import/importing/exporting-data-of-a-plc-device/blocks/exporting-blocks).
+
+### Batch 7 Item 3 — GX Works interchange
+`gx::GxProject` imports IEC/PLCopen project XML (POUs, scalar interface/global
+labels, direct device addresses, ST and IL text and basic graphical LD) and
+GX Works2/3 English listed-ladder CSV (UTF-16 LE BOM or UTF-8, tab-delimited
+quoted rows, step numbers, comments, operand continuations). Program name
+is supplied from the export filename. Separate label CSV import and project
+merge are transactional. Choose XyRadix explicitly: FX octal or Q/R hex;
+the existing runtime canonical names are octal and retain the same numerical
+bit positions. Current device bounds remain those of the existing IL engine,
+not full Q/R CPU capacity. Address-backed labels resolve to one device image;
+D/SD use INT/WORD bit storage, X/Y/M/S/T/C/SM use BOOL; T/C OUT presets in
+listed IL use existing persistent timer/counter engine with configured base.
+Scalar unbound variables use existing TiaType conversions. No unsigned
+arithmetic parity or nonzero mapped-device initialization. Invalid devices
+remain in source and fail strict compilation/loading rather than being
+executed at another address. `load_memory` and `compile_program` expose
+existing mixed scheduler integration. XML ladder supports NO/NC contacts,
+parallel merges, terminal coils; unsupported graphical blocks and coil
+continuation reject. Unsupported network bodies retained. Not a native
+.gxw/.gx3 decoder or verified vendor XML roundtrip, no automatic POU linking,
+FB instance creation or task schedule; IEC XML fixtures are synthetic.
+Refs: Mitsubishi GX Works2 simple project operating manual section 6.16,
+GX Works3 operating manual section 6.3 and IEC61131-10 XML import section.
