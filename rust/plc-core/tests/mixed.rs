@@ -64,7 +64,7 @@ const FBD_COPY:&str=r#"[{"nodes":[{"id":"r","kind":"READ","tag":"A"},{"id":"w","
  let calls=vec![call(&m,"LAD",L::Lad,lad),Call::network("STL",Body::Compiled{language:L::Stl,vm:stl},&m).unwrap(),call(&m,"IL",L::Il,"LDP X0\nOUT M0\nLD X0\nSET M1\nEND"),call(&m,"FBD",L::Fbd,fbd),Call::network("SFC",Body::Sequential(chart(&m,flag,status)),&m).unwrap(),Call::network("ST",Body::Compiled{language:L::St,vm:st},&m).unwrap()];
  // X0 reset restores its declared false value; an I/O adapter supplies it each scan.
  struct Input;impl Io for Input{fn read_inputs(&mut self,m:&mut Memory)->Result<(),String>{set(m,"X0",Value::Bool(true));Ok(())}fn write_outputs(&mut self,_:&Memory)->Result<(),String>{Ok(())}}
- let mut r=Runtime::new(m,scheduler(calls),Input,ms(10),ms(1000)).unwrap();r.start().unwrap();r.run_once().unwrap();assert_eq!(get(r.memory(),"LadQ"),Value::Bool(true));assert_eq!(get(r.memory(),"STQ"),Value::Bool(true));r.tick().unwrap();
+ let mut r=Runtime::new(m,scheduler(calls),Input,ms(10),ms(1000)).unwrap();r.start().unwrap();r.run_once().unwrap();assert_eq!(get(r.memory(),"LadQ"),Value::Bool(true));assert_eq!(get(r.memory(),"STQ"),Value::Bool(true));std::thread::sleep(ms(12));r.run_once().unwrap();
  for n in ["LadQ","STQ","M0"]{assert_eq!(get(r.memory(),n),Value::Bool(false));}for n in ["StlQ","FbdQ","SfcQ","M1"]{assert_eq!(get(r.memory(),n),Value::Bool(true));}
  r.stop().unwrap();r.reset().unwrap();let p=r.program().tasks()[0].mixed_program().unwrap();assert_eq!(p.completed_scans(),0);assert!(p.calls()[4].chart().unwrap().step(0).unwrap().active);
  for n in ["LadQ","STQ","M0","M1","StlQ","FbdQ","SfcQ"]{assert_eq!(get(r.memory(),n),Value::Bool(false));}
@@ -78,7 +78,7 @@ const FBD_COPY:&str=r#"[{"nodes":[{"id":"r","kind":"READ","tag":"A"},{"id":"w","
  impl Io for Count{fn read_inputs(&mut self,_:&mut Memory)->Result<(),String>{self.reads.fetch_add(1,Ordering::Relaxed);Ok(())}fn write_outputs(&mut self,_:&Memory)->Result<(),String>{self.writes.fetch_add(1,Ordering::Relaxed);Ok(())}}
  let reads=Arc::new(AtomicUsize::new(0));let writes=Arc::new(AtomicUsize::new(0));
  let mut r=Runtime::new(m,scheduler(calls),Count{reads:reads.clone(),writes:writes.clone()},ms(10),ms(1000)).unwrap();r.start().unwrap();let baseline=writes.load(Ordering::Relaxed);
- for i in 1..=5{r.tick().unwrap();assert_eq!(get(r.memory(),"A"),Value::DInt(i));assert_eq!(get(r.memory(),"B"),Value::DInt(i+5));assert_eq!(get(r.memory(),"Q"),Value::Bool(true));assert_eq!(r.program().tasks()[0].mixed_program().unwrap().completed_scans(),i as u64);}
+ for i in 1..=5{if i>1{std::thread::sleep(ms(12));}r.run_once().unwrap();assert_eq!(get(r.memory(),"A"),Value::DInt(i));assert_eq!(get(r.memory(),"B"),Value::DInt(i+5));assert_eq!(get(r.memory(),"Q"),Value::Bool(true));assert_eq!(r.program().tasks()[0].mixed_program().unwrap().completed_scans(),i as u64);}
  assert_eq!(reads.load(Ordering::Relaxed),5);assert_eq!(writes.load(Ordering::Relaxed)-baseline,5);
  assert_eq!(r.program().tasks()[0].diagnostics().cycles,5);assert!(r.program().tasks()[0].mixed_program().unwrap().calls().iter().all(|c|c.completed_calls()==5));
 }
