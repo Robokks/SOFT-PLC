@@ -59,3 +59,11 @@ unsupported Transfer-Encoding/Expect, oversized or incomplete bodies are
 rejected. Explicit write-side TCP shutdown follows the response to avoid
 losing the rejection on normal close. Regression exercises both combined
 and separately transmitted POST headers/body on Linux and Windows.
+
+Accepted HMI sockets explicitly switch to blocking mode with bounded read
+and write timeouts, independently of the nonblocking listener. This avoids
+Winsock inherited nonblocking mode and premature close before request data
+arrives. Header reads use a one-second total deadline, and connection I/O
+errors are logged with OS error codes. Regression repeatedly checks strict
+403 status/body for both immediate and delayed fragmented GET headers;
+no socket abort is counted as success.

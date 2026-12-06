@@ -26,9 +26,17 @@ def ports():
 def http(port,path="/"):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=3) as r:
         return r.read()
-def assert_forbidden(port, request, expected_body, fragmented=False):
+def assert_forbidden(port, request, expected_body, fragmented=False, delayed_header=False):
     with socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
-        if fragmented:
+        if delayed_header:
+            # Ensure accept happens before any request bytes exist, then
+            # split the header itself. This catches inherited nonblocking
+            # sockets on Windows, independently of POST body handling.
+            time.sleep(0.05)
+            sock.sendall(request[:7])
+            time.sleep(0.05)
+            sock.sendall(request[7:])
+        elif fragmented:
             header,body=request.split(b"\r\n\r\n",1)
             sock.sendall(header+b"\r\n\r\n")
             # Exercise delayed request body; do not half-close the client,
@@ -143,8 +151,12 @@ async def test():
                     assert tags["Text"]["value"]=="motor Ω"
                     # Parse the complete HTTP status/header, not a single TCP
                     # recv: a status line may be split across TCP segments.
-                    assert_forbidden(hmi, b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
-                                     b"Loopback host required")
+                    bad_host = b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n"
+                    # No retry or ignored socket exception: every request
+                    # must return the full 403, including delayed headers.
+                    for _ in range(6):
+                        assert_forbidden(hmi, bad_host, b"Loopback host required")
+                        assert_forbidden(hmi, bad_host, b"Loopback host required", delayed_header=True)
                     # Local clients must not be able to write any PLC tag
                     # through HTTP, even when OPC UA input writes are enabled.
                     for target in ("Motor", "Start"):

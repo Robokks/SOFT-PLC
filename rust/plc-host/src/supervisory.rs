@@ -88,7 +88,20 @@ impl Services{
    listener.set_nonblocking(true).map_err(|e|e.to_string())?;s.http_address=Some(listener.local_addr().map_err(|e|e.to_string())?);
    let shared=s.shared.clone();let stop=s.stop.clone();
    s.threads.push(thread::Builder::new().name("softplc-http".into()).spawn(move||{
-    while !stop.load(Ordering::Acquire){match listener.accept(){Ok((mut stream,peer))=>{if peer.ip().is_loopback(){let _=http(&mut stream,&shared);}},Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(10)),Err(_)=>break,}}
+    while !stop.load(Ordering::Acquire){
+     match listener.accept(){
+      Ok((mut stream,peer))=>{
+       if peer.ip().is_loopback(){
+        if let Err(e)=http(&mut stream,&shared){
+         eprintln!("HMI HTTP connection {peer}: {e} (kind={:?}, os={:?})",e.kind(),e.raw_os_error());
+        }
+       }
+      },
+      Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(10)),
+      Err(e) if matches!(e.kind(),std::io::ErrorKind::Interrupted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted)=>continue,
+      Err(e)=>{eprintln!("HMI HTTP listener: {e}");break;},
+     }
+    }
    }).map_err(|e|e.to_string())?);
   }
   if let Some(port)=config.opcua{
@@ -134,11 +147,26 @@ fn response(s:&mut TcpStream,status:&str,ty:&str,body:&[u8])->std::io::Result<()
  let header=format!("HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\r\n",body.len());s.write_all(header.as_bytes())?;s.write_all(body)?;s.shutdown(std::net::Shutdown::Write)
 }
 fn http(s:&mut TcpStream,shared:&Shared)->std::io::Result<()>{
+ // The listener is nonblocking for shutdown responsiveness. Winsock
+ // accept can inherit that mode; a read timeout does not change it.
+ // Use bounded blocking I/O on each accepted connection on every OS.
+ s.set_nonblocking(false)?;
+ s.set_nodelay(true)?;
  s.set_read_timeout(Some(Duration::from_millis(250)))?;s.set_write_timeout(Some(Duration::from_millis(500)))?;
- let mut b=Vec::with_capacity(1024);let mut chunk=[0u8;512];let start=Instant::now();
+ let mut b=Vec::with_capacity(1024);let mut chunk=[0u8;512];let deadline=Instant::now()+Duration::from_secs(1);
  while !b.windows(4).any(|x|x==b"\r\n\r\n"){
-  if start.elapsed()>Duration::from_secs(1)||b.len()>=8192{return response(s,"400 Bad Request","text/plain",b"Invalid request");}
-  let n=s.read(&mut chunk)?;if n==0{return Ok(());}b.extend_from_slice(&chunk[..n]);
+  if b.len()>=8192{return response(s,"400 Bad Request","text/plain",b"Invalid request");}
+  let left=deadline.saturating_duration_since(Instant::now());
+  if left.is_zero(){return response(s,"408 Request Timeout","text/plain",b"Incomplete request header");}
+  s.set_read_timeout(Some(left.min(Duration::from_millis(250))))?;
+  let take=(8192-b.len()).min(chunk.len());
+  match s.read(&mut chunk[..take]){
+   Ok(0) if b.is_empty()=>return Ok(()),
+   Ok(0)=>return response(s,"400 Bad Request","text/plain",b"Incomplete request header"),
+   Ok(n)=>b.extend_from_slice(&chunk[..n]),
+   Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>continue,
+   Err(e)=>return Err(e),
+  }
  }
  // Interpret only the HTTP header, not a coalesced request body.
  let end=b.windows(4).position(|x|x==b"\r\n\r\n").ok_or_else(||std::io::Error::other("missing HTTP header terminator"))?;
