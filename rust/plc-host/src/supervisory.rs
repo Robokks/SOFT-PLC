@@ -88,7 +88,7 @@ impl Services{
    listener.set_nonblocking(true).map_err(|e|e.to_string())?;s.http_address=Some(listener.local_addr().map_err(|e|e.to_string())?);
    let shared=s.shared.clone();let stop=s.stop.clone();
    s.threads.push(thread::Builder::new().name("softplc-http".into()).spawn(move||{
-    while !stop.load(Ordering::Acquire){match listener.accept(){Ok((mut stream,peer))=>{if peer.ip().is_loopback(){let _=http(&mut stream,&shared);}},Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(10)),Err(_)=>break;}}
+    while !stop.load(Ordering::Acquire){match listener.accept(){Ok((mut stream,peer))=>{if peer.ip().is_loopback(){let _=http(&mut stream,&shared);}},Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(10)),Err(_)=>break,}}
    }).map_err(|e|e.to_string())?);
   }
   if let Some(port)=config.opcua{
