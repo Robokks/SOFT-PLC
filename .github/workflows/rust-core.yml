@@ -17,7 +17,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install native Studio dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgl1-mesa-dri libclang-dev cmake libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth
+      - name: Configure LLVM on Windows for open62541 bindings
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (!(Test-Path "$llvm\libclang.dll")) { throw "Missing libclang.dll on Windows runner" }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
       - run: rustup update stable
       - name: Check standalone core feature resolution
         run: cargo +stable check -p softplc-core --lib
@@ -58,6 +65,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install independent OPC UA test client
+        run: python -m pip install asyncua==1.1.8
+      - name: Linux OPC UA and HTTP HMI smoke
+        if: runner.os == 'Linux'
+        run: python tests/supervisory_smoke.py target/release/softplc-runtime rust/plc-host/examples/motor.softplc.json
       - name: Linux release C ABI smoke
         if: runner.os == 'Linux'
         run: python tests/portable_abi.py target/release rust/plc-host/examples/motor.softplc.json
@@ -82,6 +94,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/portable_abi.py portable portable/motor.softplc.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/supervisory_smoke.py portable/softplc-runtime.exe portable/motor.softplc.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item docs/opcua-hmi.md portable/
           Compress-Archive -Path portable/* -DestinationPath softplc-windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'

@@ -1,0 +1,90 @@
+"""Independent asyncua client exercises real released runtime over TCP.
+Python is CI-only; the deployed EXE has no Python dependency."""
+import asyncio
+import json
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from asyncua import Client, ua
+
+exe = pathlib.Path(sys.argv[1]).resolve()
+project = pathlib.Path(sys.argv[2]).resolve()
+def ports():
+    with socket.socket() as a, socket.socket() as b:
+        a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0))
+        return a.getsockname()[1], b.getsockname()[1]
+def http(port,path="/"):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=3) as r:
+        return r.read()
+async def test():
+    port,hmi=ports()
+    with tempfile.TemporaryDirectory() as tmp:
+        root=pathlib.Path(tmp)
+        p=json.loads(project.read_text(encoding="utf-8"))
+        kinds=[("I16","INT",ua.VariantType.Int16,-1234),("I32","DINT",ua.VariantType.Int32,123456),("I64","LINT",ua.VariantType.Int64,9007199254740993),("F32","REAL",ua.VariantType.Float,12.25),("F64","LREAL",ua.VariantType.Double,-34.125),("Text","STRING",ua.VariantType.String,"motor Ω")]
+        for name,kind,_,_ in kinds:
+            p["tags"].append({"name":name,"region":"Input","db":1,"offset":None,"bit":None,"datatype":kind,"initial":"" if kind=="STRING" else "0"})
+        f=root/"ua.softplc.json";f.write_text(json.dumps(p),encoding="utf-8")
+        with (root/"runtime.log").open("w+",encoding="utf-8") as log:
+            proc=subprocess.Popen([str(exe),str(f),"--opcua-port",str(port),"--hmi-port",str(hmi),"--ua-write-inputs","true"],stdout=log,stderr=log)
+            try:
+                deadline=time.monotonic()+30
+                while True:
+                    assert proc.poll() is None,"runtime exited during startup"
+                    try:
+                        page=http(hmi);data=json.loads(http(hmi,"/api/tags"))
+                        if data["state"]=="Run":
+                            with socket.create_connection(("127.0.0.1",port),timeout=1): pass
+                            break
+                    except (OSError,ValueError): pass
+                    assert time.monotonic()<deadline,"services startup timeout"
+                    await asyncio.sleep(.1)
+                assert b"SOFT PLC" in page and b"/api/tags" in page
+                async with Client(f"opc.tcp://127.0.0.1:{port}",timeout=5) as client:
+                    ns=await client.get_namespace_index("urn:robokks:softplc:tags")
+                    folder=client.get_node(ua.NodeId("PLC",ns))
+                    children=await folder.get_children()
+                    assert len(children)>=len(p["tags"])
+                    def node(name): return client.get_node(ua.NodeId("tag:"+name,ns))
+                    assert await node("Start").read_value() is False
+                    await node("Start").write_value(ua.Variant(True,ua.VariantType.Boolean))
+                    for name,kind,typ,value in kinds:
+                        await node(name).write_value(ua.Variant(value,typ))
+                    deadline=time.monotonic()+5
+                    while not await node("Motor").read_value():
+                        assert time.monotonic()<deadline
+                        await asyncio.sleep(.02)
+                    for name,kind,typ,value in kinds:
+                        assert await node(name).read_data_type_as_variant_type()==typ
+                        assert await node(name).read_value()==value,(name,value)
+                    for name,val in [("Motor",ua.Variant(False,ua.VariantType.Boolean)),("I16",ua.Variant("wrong",ua.VariantType.String)),("Text",ua.Variant("x"*255,ua.VariantType.String))]:
+                        try:
+                            await node(name).write_value(val)
+                        except ua.UaStatusCodeError: pass
+                        else: raise AssertionError("invalid write accepted: "+name)
+                    data=json.loads(http(hmi,"/api/tags"))
+                    tags={t["name"]:t for t in data["tags"]}
+                    assert tags["Motor"]["value"] is True and tags["Motor"]["opcua_writable"] is False
+                    assert tags["I64"]["display"]=="9007199254740993"
+                    assert tags["Text"]["value"]=="motor Ω"
+                    # No write route; reject non-local Host (DNS rebinding).
+                    with socket.create_connection(("127.0.0.1",hmi),timeout=3) as s:
+                        s.sendall(b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+                        assert b"403 Forbidden" in s.recv(1024)
+                    await node("Stop").write_value(ua.Variant(True,ua.VariantType.Boolean))
+                    deadline=time.monotonic()+5
+                    while await node("Motor").read_value():
+                        assert time.monotonic()<deadline
+                        await asyncio.sleep(.02)
+            finally:
+                proc.terminate()
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill();proc.wait(timeout=5)
+                log.seek(0);print(log.read()[-12000:])
+    print("Independent OPC UA typed read/write and HTTP HMI smoke passed")
+asyncio.run(test())

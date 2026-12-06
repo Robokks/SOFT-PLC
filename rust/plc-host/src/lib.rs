@@ -46,3 +46,5 @@ pub fn write_batch(c:&mut Cpu,source:&str)->Result<()>{
 mod ffi;
 
 pub mod connected;
+
+pub mod supervisory;

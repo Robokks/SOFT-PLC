@@ -18,3 +18,5 @@ ctrlc = "3.4"
 
 serde = { version = "1", features = ["derive"] }
 serialport = { version = "4.7", default-features = false }
+
+open62541 = { version = "=0.12.1", default-features = false }

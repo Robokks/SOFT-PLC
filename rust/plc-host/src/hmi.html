@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SOFT PLC | Live HMI</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui;background:#101923;color:#e4edf5}body{margin:0}header,main{padding:20px max(20px,calc((100vw - 1100px)/2))}header{background:#1b2938;border-bottom:1px solid #37495b}h1{font-size:23px;margin:0 0 8px}small{color:#a9bacb}section{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:20px}.tile{background:#1b2938;padding:16px;min-width:140px;border-radius:8px}.tile b{display:block;font-size:22px;margin-top:8px}input{padding:10px;width:min(95%,360px);border:1px solid #52677a;background:#131e2a;color:inherit;border-radius:5px}table{width:100%;border-collapse:collapse;margin-top:12px;background:#162331}td,th{text-align:left;padding:10px;border-bottom:1px solid #304254}th{background:#26394b}td{overflow-wrap:anywhere}.good{color:#7ed5a0}.bad{color:#ffad9f}#notice{margin:12px 0}footer{padding:12px;color:#9aafc1}
+</style>
+<header><h1>SOFT PLC · Live HMI</h1><small>Local read-only process monitoring</small></header>
+<main><section><div class="tile">CPU state<b id="state">—</b></div><div class="tile">Completed scans<b id="cycles">—</b></div><div class="tile">Snapshot age<b id="age">—</b></div><div class="tile">Tags<b id="count">—</b></div></section>
+<label for="filter">Filter tags</label> <input id="filter" placeholder="Search by name" autocomplete="off"><div id="notice" role="status">Connecting…</div>
+<table><thead><tr><th>Tag</th><th>Data type</th><th>Live value</th><th>OPC UA access</th></tr></thead><tbody id="rows"></tbody></table><footer>Polling every 500 ms. No browser write controls. Not a safety interface.</footer></main>
+<script>
+const $=id=>document.getElementById(id);const types={1:'Bool',2:'SByte',3:'Byte',4:'Int16',6:'Int32',8:'Int64',9:'UInt64',10:'Float',11:'Double',12:'String'};
+let latest=[];function render(){const q=$('filter').value.toLowerCase();const frag=document.createDocumentFragment();for(const tag of latest){if(!tag.name.toLowerCase().includes(q))continue;const tr=document.createElement('tr');for(const v of [tag.name,types[tag.type_id]||tag.type_id,tag.display,tag.opcua_writable?'Read/write':'Read only']){const td=document.createElement('td');td.textContent=String(v);tr.append(td)}frag.append(tr)}$('rows').replaceChildren(frag)}$('filter').addEventListener('input',render);
+async function refresh(){try{const res=await fetch('/api/tags',{cache:'no-store',signal:AbortSignal.timeout(1800)});if(!res.ok)throw Error('HTTP '+res.status);const d=await res.json();latest=d.tags;$('state').textContent=d.state;$('cycles').textContent=d.cycles;$('age').textContent=d.age_ms+' ms';$('count').textContent=latest.length;$('notice').textContent='Live · '+new Date().toLocaleTimeString();$('notice').className='good';render()}catch(e){latest=[];render();for(const id of ['state','cycles','age','count'])$(id).textContent='—';$('notice').textContent='Disconnected or stale data';$('notice').className='bad'}finally{setTimeout(refresh,500)}}refresh();
+</script></html>

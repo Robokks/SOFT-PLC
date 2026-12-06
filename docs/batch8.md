@@ -248,3 +248,7 @@ fallback flag. No hidden VM timer/edge/counter state, SFC marking, physical
 outputs or temporary call frames are restored. Tests cover simulated restart,
 nonretain initial values, isolated FB static fields, corrupt slots, lock,
 schema/project mismatch, failed write/fault and actual release EXE/DLL restart.
+
+## Item 6 — OPC UA and industrial HMI
+
+See [OPC UA and HTML5 HMI](opcua-hmi.md) for the local runtime integration, typed mappings, safety restrictions and regression scope.
