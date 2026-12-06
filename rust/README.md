@@ -68,3 +68,45 @@ STL direct-address support resolves declared I/Q/M (E/A aliases), IB/IW/ID, QB/Q
 Batch 6 Mitsubishi IL: `mitsubishi_il::compile` lowers LD/LDI/AND/ANI/OR/ORI/OUT/SET/RST/PLS/PLF/MC/MCR/NOP/END to shared VM operations, with declared symbolic devices and strictly nested N0–N7 master control zones. Disabled zones force normal outputs off, preserve SET/RST state and suppress pulses. Pulse history follows gated power; native GX CPU behavior on MC re-enable needs hardware differential verification. No native GX project import, device radix mapping, timer/counter device instructions or arbitrary MCR unwinding is claimed. Unsupported syntax is rejected.
 
 Batch 6 Item 3 expanded MELSEC IL: lexer supports newline instructions, comments, comma-separated operands and named/P-number labels; compiler validates device ranges (X/Y octal, M/S/T/C/D decimal, configured SM/SD 0..9999) and emits shared VM instructions. declare_device binds individual devices to disjoint process-image offsets; X/SM/SD read-only, Y in output image. Supports LD/LDI/LDP/LDF, AND/ANI/ANDP/ANDF, OR/ORI/ORP/ORF, OUT/SET/RST, PLS/PLF, MC/MCR N0..N7, MPS/MRD/MPP (11-level stack), NOP/END, CJ/SCJ, LD=/LD<>/LD</LD>/LD<=/LD>= with INT/DINT operands and K/H constants. SCJ delays jump until subsequent enabled execution; CJ immediate. Jumps cannot enter MC or stack regions; stateful op reentry within a scan faults. OUT Tn Kp uses nonretentive TON with configured per-device time base (default 100 ms); OUT Cn Kp uses saturating rising-edge counter, RST clears contact and state, optional Cn.CV DINT. Presets literal 1..32767. Not a full GX Works CPU emulator: no model-specific SM/SD behavior, native retentive/high-speed timers/counters or register-preset timer coil yet. Source references: Mitsubishi Q-series GX Works2 basic course SH-081123ENG, section 4.6 (CJ/SCJ). Tests use actual VM scans and scheduler.
+
+### Batch 6 Item 4 — FBD
+
+`fbd::compile_json(source, memory, budget)` accepts an array of networks with
+`nodes` and directed `wires`. Each node has an ID and kind; each wire has
+`from` and `to` endpoints with `node` and `pin`. For example:
+
+```json
+[{"language":"FBD","nodes":[
+  {"id":"start","kind":"CONTACT","tag":"I0.0"},
+  {"id":"stop","kind":"CONTACT","tag":"I0.1","nc":true},
+  {"id":"and","kind":"AND"},
+  {"id":"motor","kind":"COIL","tag":"Q0.0"}
+],"wires":[
+  {"from":{"node":"start","pin":"OUT"},"to":{"node":"and","pin":"IN1"}},
+  {"from":{"node":"stop","pin":"OUT"},"to":{"node":"and","pin":"IN2"}},
+  {"from":{"node":"and","pin":"OUT"},"to":{"node":"motor","pin":"IN"}}
+]}]
+```
+
+The typed Rust graph API is also available. Pin conventions: READ/CONTACT/CONSTANT
+produce OUT; WRITE/COIL consume IN; binary logic/math/comparison consume IN1/IN2
+and produce OUT; NOT/CONVERT consume IN and produce OUT. TON/TOF use IN/PT and
+Q/ET; CTU uses CU/R/PV, CTD uses CD/LD/PV, both return Q/CV; SR/RS use S/R and Q.
+CONSTANT specifies type and value (TIME in milliseconds); CONVERT specifies to
+and optional rounding (truncate or nearest_even). COIL modes normal, negated,
+set, reset. Typed BOOL/BYTE/INT/DINT/REAL/LREAL/TIME conversion uses existing
+checked scalar operations, with explicit conversions required between types.
+
+Graph validation uses deterministic Kahn topological sorting with declaration
+index as a tie-breaker; wires may fan out but each input must have exactly one
+driver. Cycles, unknown pins/nodes, duplicate IDs, multiple same-network tag
+writes, invalid types and read-only writes are rejected. Tag reads precede
+network writes; subsequent networks see completed prior network writes.
+Explicit tag feedback models scan-to-scan state, not combinational feedback.
+Writes are not a cross-network transaction and a runtime fault may leave
+earlier marker/DB writes committed. Timers, counters and latches use persistent
+per-node shared VM instances, reset with the scheduler; no graph allocation or
+sorting in the scan. Symbolic and declared I/Q/M/DB addresses share the STL
+resolver. Supports the requested standard FBs plus XOR/MOD and contact/coil
+modes. No arbitrary vendor FBD XML, user-defined FB call, implicit EN/ENO or
+in-place wire feedback; those require additional compiler/import work.

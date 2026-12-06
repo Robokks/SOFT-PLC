@@ -23,6 +23,7 @@ pub enum Op {
     Load{dst:usize,tag:TagId}, Store{tag:TagId,src:usize},
     Copy{dst:usize,src:usize}, Arithmetic{dst:usize,a:usize,b:usize,op:Arithmetic},
     Compare{dst:usize,a:usize,b:usize,op:Compare},
+    Convert{dst:usize,src:usize,to:operations::Type,rounding:operations::Rounding},
     Bits{dst:usize,a:usize,b:usize,op:BitOp}, Not{dst:usize,src:usize},
     Timer{instance:usize,input:usize,preset:usize,q:usize,et:usize},
     Retentive{instance:usize,input:usize,reset:usize,preset:usize,q:usize,et:usize},
@@ -72,6 +73,7 @@ impl Vm {
                     (matches!(a,Value::Time(_))&&!matches!(op,Arithmetic::Add|Arithmetic::Sub)){return Err("unsupported arithmetic types".into());}
                 self.types(dst,a)
             },
+            Op::Convert{dst,src,to,rounding}=>self.types(dst,&operations::convert(&self.reg(src)?.zero(),to,rounding)?),
             Op::Compare{dst,a,b,..}=>{if !same(self.reg(a)?,self.reg(b)?){return Err("comparison type mismatch".into());}self.types(dst,&Value::Bool(false))},
             Op::Bits{dst,a,b,op}=>self.types(dst,&operations::bitwise(op,self.reg(a)?,self.reg(b)?)?),
             Op::Not{dst,src}=>self.types(dst,&operations::bit_not(self.reg(src)?)?),
@@ -143,6 +145,7 @@ impl Vm {
                 Op::Store{tag,src}=>{if !m.program_writable(tag)?{return Err("read-only program tag".into());}m.write(tag,self.regs[src].clone())?;},
                 Op::Copy{dst,src}=>self.regs[dst]=self.regs[src].clone(),
                 Op::Arithmetic{dst,a,b,op}=>self.regs[dst]=operations::arithmetic(op,&self.regs[a],&self.regs[b])?,
+                Op::Convert{dst,src,to,rounding}=>self.regs[dst]=operations::convert(&self.regs[src],to,rounding)?,
                 Op::Compare{dst,a,b,op}=>self.regs[dst]=Value::Bool(operations::compare(op,&self.regs[a],&self.regs[b])?),
                 Op::Bits{dst,a,b,op}=>self.regs[dst]=operations::bitwise(op,&self.regs[a],&self.regs[b])?,
                 Op::Not{dst,src}=>self.regs[dst]=operations::bit_not(&self.regs[src])?,

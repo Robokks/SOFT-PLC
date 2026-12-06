@@ -71,6 +71,30 @@ impl Memory {
     }
     pub fn has_db(&self,db:u32)->bool{self.tags.iter().any(|t|t.area==Area::Db(db))}
     pub fn find(&self,name:&str)->Option<TagId>{self.names.get(name).copied()}
+    pub fn resolve_tag(&self,n:&str)->Option<TagId>{
+  let n=n.trim();
+  if let Some(id)=self.find(n.trim_matches('"')){return Some(id);}
+  // Quoted names must resolve symbolically; never reinterpret a missing symbol as an address.
+  if n.starts_with('"')||n.ends_with('"'){return None;}
+  let normalized:String=n.chars().filter(|c|!c.is_ascii_whitespace()).map(|c|c.to_ascii_uppercase()).collect();
+  let text=normalized.strip_prefix('%').unwrap_or(&normalized);
+  let (area,rest)=if let Some(db)=text.strip_prefix("DB"){
+   let (number,offset)=db.split_once('.')?;
+   (Area::Db(number.parse().ok()?),offset.strip_prefix("DB")?)
+  }else{
+   let area=match text.as_bytes().first()?{b'I'|b'E'=>Area::Input,b'Q'|b'A'=>Area::Output,b'M'=>Area::Marker,_=>return None};
+   (area,&text[1..])
+  };
+  let (offset,bit,width)=if let Some(v)=rest.strip_prefix('B'){(v.parse().ok()?,None,1)}
+   else if let Some(v)=rest.strip_prefix('W'){(v.parse().ok()?,None,2)}
+   else if let Some(v)=rest.strip_prefix('D'){(v.parse().ok()?,None,4)}
+   else{let (offset,bit)=rest.strip_prefix('X').unwrap_or(rest).split_once('.')?;let bit:u8=bit.parse().ok()?;if bit>7{return None;}(offset.parse().ok()?,Some(bit),1)};
+  let id=self.find_address(Address{area,offset,bit})?;
+  let v=self.read(id).ok()?;
+  if match (bit,width,v){
+   (Some(_),1,Value::Bool(_))|(None,1,Value::Byte(_))|(None,2,Value::Int(_))|(None,4,Value::DInt(_)|Value::Real(_))=>true,_=>false
+  }{Some(id)}else{None}
+ }
     pub fn find_address(&self,a:Address)->Option<TagId>{self.addresses.get(&a).copied()}
     pub fn read(&self,id:TagId)->Result<&Value>{self.tags.get(id).map(|t|&t.value).ok_or_else(||"invalid tag".into())}
     pub fn write(&mut self,id:TagId,v:Value)->Result<()>{
