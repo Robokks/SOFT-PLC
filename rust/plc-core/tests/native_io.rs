@@ -42,3 +42,19 @@ fn rtu_round_robin_distinct_units_on_one_transport(){
  let devices=vec![Device::new(1,vec![map],vec![],wa,Duration::from_millis(10),Duration::from_secs(1)).unwrap(),Device::new(2,vec![map],vec![],wb,Duration::from_millis(10),Duration::from_secs(1)).unwrap()];
  let mut bus=Bus::new(Rtu::new(Wire{units:units.clone()},19200,11).unwrap(),devices).unwrap();bus.poll_due().unwrap().unwrap();bus.poll_due().unwrap().unwrap();sa.read_inputs(&mut m).unwrap();sb.read_inputs(&mut m).unwrap();assert_eq!(*units.lock().unwrap(),vec![1,2]);assert_eq!(m.read(a).unwrap(),&Value::Int(1));assert_eq!(m.read(b).unwrap(),&Value::Int(2));
 }
+
+#[test]
+fn stale_scan_output_is_masked_and_fault_is_latched(){
+ let mut m=Memory::default();
+ let i=m.declare("I",MemArea::Input,None,Value::Int(0)).unwrap();
+ let q=m.declare("Q",MemArea::Db(1),None,Value::Int(7)).unwrap();
+ let (mut scan,w)=link(&m,vec![i],vec![q],Failure::Fault,Duration::from_millis(20)).unwrap();
+ scan.write_outputs(&m).unwrap();
+ let epoch=w.epoch();assert_eq!(w.output().unwrap().values,vec![Value::Int(7)]);
+ std::thread::sleep(Duration::from_millis(35));
+ let stale=w.output().unwrap();assert!(!stale.enabled);assert_eq!(stale.values,vec![Value::Int(0)]);
+ scan.write_outputs(&m).unwrap();w.failed(epoch).unwrap();w.publish(epoch,&[Value::Int(5)]).unwrap();
+ assert!(scan.read_inputs(&mut m).is_err());
+ scan.safe_outputs(&m).unwrap();let stopped=w.epoch();scan.safe_outputs(&m).unwrap();
+ assert_ne!(stopped,w.epoch());assert!(!w.publish(stopped,&[Value::Int(2)]).unwrap());
+}

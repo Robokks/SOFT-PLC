@@ -4,10 +4,10 @@ use std::{sync::{Arc,Mutex,TryLockError,atomic::{AtomicU64,Ordering}},time::{Dur
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Failure{Fault,Zero,Hold}
 #[derive(Clone,Debug)]
-pub struct Image{pub epoch:u64,pub enabled:bool,pub values:Vec<Value>}
-struct Input{epoch:u64,values:Vec<Value>,good:bool,at:Instant,seq:u64}
-struct Shared{epoch:AtomicU64,output:Mutex<Image>,input:Mutex<Input>}
-pub struct ScanLink{shared:Arc<Shared>,inputs:Vec<TagId>,outputs:Vec<TagId>,zeros:Vec<Value>,policy:Failure,lease:Duration,seen:u64,created:Instant,last_good:Option<Instant>,active:bool}
+pub struct Image{pub epoch:u64,pub enabled:bool,pub values:Vec<Value>,at:Instant}
+struct Input{epoch:u64,values:Vec<Value>,good:bool,at:Instant,seq:u64,failure:Option<(u64,u64)>}
+struct Shared{epoch:AtomicU64,output:Mutex<Image>,input:Mutex<Input>,lease:Duration}
+pub struct ScanLink{shared:Arc<Shared>,inputs:Vec<TagId>,outputs:Vec<TagId>,zeros:Vec<Value>,policy:Failure,lease:Duration,seen:u64,seen_failure:Option<(u64,u64)>,created:Instant,last_good:Option<Instant>,active:bool}
 #[derive(Clone)]
 pub struct WorkerLink{shared:Arc<Shared>,input_types:Vec<Value>}
 fn same(a:&Value,b:&Value)->bool{std::mem::discriminant(a)==std::mem::discriminant(b)&&match b{Value::Real(x)=>x.is_finite(),Value::LReal(x)=>x.is_finite(),Value::String(_)=>false,_=>true}}
@@ -17,14 +17,14 @@ pub fn link(m:&Memory,inputs:Vec<TagId>,outputs:Vec<TagId>,policy:Failure,lease:
  let mut zeros=Vec::new();
  for &id in &inputs{if !seen.insert(id)||!m.program_writable(id)? && !m.is_input(id)? || m.is_output(id)?{return Err("invalid input mapping".into());}let v=m.read(id)?.zero();if !same(&v,&v){return Err("unsupported input type".into());}zeros.push(v);}
  let mut out=Vec::new();for &id in &outputs{let v=m.read(id)?.zero();if !same(&v,&v){return Err("unsupported output type".into());}out.push(v);}
- let now=Instant::now();let shared=Arc::new(Shared{epoch:AtomicU64::new(0),output:Mutex::new(Image{epoch:0,enabled:false,values:out}),input:Mutex::new(Input{epoch:0,values:zeros.clone(),good:false,at:now,seq:0})});
- Ok((ScanLink{shared:shared.clone(),inputs,outputs,zeros:zeros.clone(),policy,lease,seen:0,created:now,last_good:None,active:false},WorkerLink{shared,input_types:zeros}))
+ let now=Instant::now();let shared=Arc::new(Shared{epoch:AtomicU64::new(0),output:Mutex::new(Image{epoch:0,enabled:false,values:out,at:now}),input:Mutex::new(Input{epoch:0,values:zeros.clone(),good:false,at:now,seq:0,failure:None}),lease});
+ Ok((ScanLink{shared:shared.clone(),inputs,outputs,zeros:zeros.clone(),policy,lease,seen:0,seen_failure:None,created:now,last_good:None,active:false},WorkerLink{shared,input_types:zeros}))
 }
 impl WorkerLink{
  pub fn epoch(&self)->u64{self.shared.epoch.load(Ordering::Acquire)}
  pub fn output(&self)->Result<Image>{
   let out=self.shared.output.lock().map_err(|_|"output mailbox poisoned")?;
-  let epoch=self.epoch();if out.epoch!=epoch{return Ok(Image{epoch,enabled:false,values:out.values.iter().map(Value::zero).collect()});}Ok(out.clone())
+  let epoch=self.epoch();if out.epoch!=epoch||out.at.elapsed()>self.shared.lease{return Ok(Image{epoch,enabled:false,values:out.values.iter().map(Value::zero).collect(),at:Instant::now()});}Ok(out.clone())
  }
  pub fn publish(&self,epoch:u64,values:&[Value])->Result<bool>{
   if values.len()!=self.input_types.len()||!values.iter().zip(&self.input_types).all(|(a,b)|same(b,a)){return Err("invalid input image".into());}
@@ -34,7 +34,7 @@ impl WorkerLink{
  }
  pub fn failed(&self,epoch:u64)->Result<()>{
   let mut i=self.shared.input.lock().map_err(|_|"input mailbox poisoned")?;
-  if epoch==self.epoch(){i.epoch=epoch;i.good=false;i.at=Instant::now();i.seq=i.seq.wrapping_add(1);}Ok(())
+  if epoch==self.epoch(){i.epoch=epoch;i.good=false;i.at=Instant::now();i.seq=i.seq.wrapping_add(1);i.failure=Some((epoch,i.seq));}Ok(())
  }
 }
 impl ScanLink{
@@ -42,7 +42,7 @@ impl ScanLink{
  fn publish_output(&mut self,m:&Memory,enabled:bool)->Result<()>{
   self.transition(enabled);
   match self.shared.output.try_lock(){
-   Ok(mut out)=>{out.epoch=self.shared.epoch.load(Ordering::Acquire);out.enabled=enabled;for (v,id) in out.values.iter_mut().zip(&self.outputs){*v=if enabled{m.read(*id)?.clone()}else{v.zero()};}Ok(())},
+   Ok(mut out)=>{out.epoch=self.shared.epoch.load(Ordering::Acquire);out.enabled=enabled;out.at=Instant::now();for (v,id) in out.values.iter_mut().zip(&self.outputs){*v=if enabled{m.read(*id)?.clone()}else{v.zero()};}Ok(())},
    Err(TryLockError::WouldBlock)=>Ok(()),Err(TryLockError::Poisoned(_))=>Err("output mailbox poisoned".into())
   }
  }
@@ -52,7 +52,7 @@ impl Io for ScanLink{
  fn read_inputs(&mut self,m:&mut Memory)->Result<()>{
   let mut bad=false;
   match self.shared.input.try_lock(){
-   Ok(i)=>{if i.seq!=self.seen{self.seen=i.seq;if i.epoch==self.shared.epoch.load(Ordering::Acquire){if i.good&&i.at.elapsed()<=self.lease{
+   Ok(i)=>{if let Some(f)=i.failure{if Some(f)!=self.seen_failure{self.seen_failure=Some(f);if f.0==self.shared.epoch.load(Ordering::Acquire)&&self.policy==Failure::Fault{bad=true;}}}if i.seq!=self.seen{self.seen=i.seq;if i.epoch==self.shared.epoch.load(Ordering::Acquire){if i.good&&i.at.elapsed()<=self.lease{
      for (&id,v) in self.inputs.iter().zip(&i.values){if !same(m.read(id)?,v){return Err("input schema changed".into());}}
      for (&id,v) in self.inputs.iter().zip(&i.values){m.write(id,v.clone())?;}self.last_good=Some(i.at);
     }else{bad=true;}}}},
@@ -61,7 +61,7 @@ impl Io for ScanLink{
   if bad||self.last_good.unwrap_or(self.created).elapsed()>self.lease{self.failure(m)?;}Ok(())
  }
  fn write_outputs(&mut self,m:&Memory)->Result<()>{self.publish_output(m,true)}
- fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.transition(false);self.publish_output(m,false)}
+ fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.shared.epoch.fetch_add(1,Ordering::AcqRel);self.active=false;self.created=Instant::now();self.last_good=None;self.publish_output(m,false)}
 }
 /// Multiple independent links; reject overlapping input ownership at construction.
 pub struct Links{links:Vec<ScanLink>}
