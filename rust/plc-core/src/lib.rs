@@ -17,3 +17,5 @@ pub mod modbus;
 pub mod serial;
 
 pub mod modbus_server;
+
+pub mod json_io;
