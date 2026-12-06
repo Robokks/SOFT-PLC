@@ -101,3 +101,25 @@ Regression tests exercise real Studio worker TCP handoff and lifecycle,
 external opt-in rejection, and return to offline simulation. Physical serial,
 remote TLS commissioning, independent device watchdog, and extended outage/
 endurance qualification remain separate. No physical equipment was operated.
+
+## Item 2 — native graphical editors
+LAD/FBD/SFC tabs select existing matching networks or add a native network to
+the selected OB. Structured editor operations modify the existing JSON compiler
+source; Build runs the existing VM/scheduler. Source tab remains available.
+LAD supports series/parallel groups, NO/NC/P/N contacts, standard blocks and
+normal/set/reset/negated coils. P/N compiler lowering uses existing Edge and
+AND VM operations, sampling the tag independently of incoming power. Retentive
+coil UI maps to SET (retains between scans until reset); power-cycle retention
+is deferred. FBD supports draggable standard blocks, click-output/click-input
+wires, reconnect and delete, real topological-order display, tag/constant
+properties. Layout is session-only (program topology persists); no saved
+coordinates or custom user-defined FBs in this increment. SFC directed arcs,
+steps, transitions, guards, actions and all nine qualifiers are editable.
+Action body uses existing source editor field. Graph edits disabled in RUN;
+live tag values are read-only sampled snapshots, not per-instruction power
+flow or active SFC marking. Build is the authoritative typed validation.
+Undo for recent source edits; original source is preserved when parsing fails.
+Editor caps rendering/additions to 256 elements per collection and nested
+LAD display depth 16; source editor remains available for larger projects.
+Tests exercise actual PLC runtime and editor serialization, wire/arc mutations,
+P/N history and worker overlay. Linux GUI smoke visits all three graph tabs.

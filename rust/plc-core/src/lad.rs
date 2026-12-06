@@ -4,6 +4,7 @@ use crate::{memory::{Memory,Result,TagId,Value},operations::{BitOp,Arithmetic,Co
 pub enum Node {
     Rail,
     Contact { from:usize, tag:TagId, normally_closed:bool },
+    EdgeContact { from:usize, tag:TagId, falling:bool },
     Join { left:usize,right:usize },
     Compare { from:usize,a:Operand,b:Operand,op:Compare },
     Math { from:usize,a:Operand,b:Operand,op:Arithmetic,out:TagId },
@@ -51,6 +52,13 @@ pub fn compile(networks:&[Network],memory:&Memory,budget:usize)->Result<Vm>{
                     if normally_closed{emit(&mut code,Op::Not{dst:b,src:b})?;}
                     let dst=reg(&mut regs)?;
                     emit(&mut code,Op::Bits{dst,a,b,op:BitOp::And})?;dst
+                },
+                Node::EdgeContact{from,tag,falling}=>{
+                    let a=source(from)?;let b=reg(&mut regs)?;let pulse=reg(&mut regs)?;let dst=reg(&mut regs)?;
+                    emit(&mut code,Op::Load{dst:b,tag})?;
+                    let instance=states.len();states.push(if falling{StatefulKind::Falling}else{StatefulKind::Rising});
+                    emit(&mut code,Op::Edge{instance,input:b,q:pulse})?;
+                    emit(&mut code,Op::Bits{dst,a,b:pulse,op:BitOp::And})?;dst
                 },
                 Node::Join{left,right}=>{
                     let (a,b)=(source(left)?,source(right)?);
@@ -151,6 +159,7 @@ pub fn parse_json(source:&str,memory:&Memory)->Result<Vec<Network>>{
             let kind=v.get("kind").map(|x|x.as_str().ok_or("invalid LAD kind")).transpose()?.unwrap_or("contact");
             let node=match kind.to_ascii_uppercase().as_str(){
                 "CONTACT"=>{fields(v,&["kind","tag","nc"])?;Node::Contact{from,tag:tag(&v["tag"],m)?,normally_closed:v.get("nc").map(|x|x.as_bool().ok_or("invalid NC flag")).transpose()?.unwrap_or(false)}},
+                "P"|"N"=>{fields(v,&["kind","tag"])?;Node::EdgeContact{from,tag:tag(&v["tag"],m)?,falling:kind.eq_ignore_ascii_case("N")}},
                 "EQ"|"NE"|"LT"|"LE"|"GT"|"GE"=>{fields(v,&["kind","a","b"])?;let op=match kind.to_ascii_uppercase().as_str(){"EQ"=>Compare::Eq,"NE"=>Compare::Ne,"LT"=>Compare::Lt,"LE"=>Compare::Le,"GT"=>Compare::Gt,_=>Compare::Ge};Node::Compare{from,a:operand(&v["a"],m)?,b:operand(&v["b"],m)?,op}},
                 "ADD"|"SUB"|"MUL"|"DIV"|"MOD"=>{fields(v,&["kind","a","b","out"])?;let op=match kind.to_ascii_uppercase().as_str(){"ADD"=>Arithmetic::Add,"SUB"=>Arithmetic::Sub,"MUL"=>Arithmetic::Mul,"DIV"=>Arithmetic::Div,_=>Arithmetic::Mod};Node::Math{from,a:operand(&v["a"],m)?,b:operand(&v["b"],m)?,op,out:tag(&v["out"],m)?}},
                 "TON"|"TOF"|"TP"=>{fields(v,&["kind","pt","q","et"])?;Node::Timer{from,kind:match kind.to_ascii_uppercase().as_str(){"TON"=>TimerKind::Ton,"TOF"=>TimerKind::Tof,_=>TimerKind::Tp},preset:operand(&v["pt"],m)?,q:optional(&v["q"],m)?,et:optional(&v["et"],m)?}},
