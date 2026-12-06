@@ -54,8 +54,12 @@ impl Project{
   Ok(())
  }
  pub fn compile(&self)->Result<Cpu>{
+  let (m,s,period,watchdog)=self.compile_parts()?;Runtime::new(m,s,VirtualIo,period,watchdog)
+ }
+ /// Compile once, independently of the selected I/O adapter.
+ pub fn compile_parts(&self)->Result<(Memory,Scheduler,Duration,Duration)>{
   self.validate()?;
-  if let Some(i)=&self.import{return i.compile();}
+  if let Some(i)=&self.import{return i.compile_parts();}
   let mut m=Memory::default();for t in &self.tags{t.declare(&mut m).map_err(|e|format!("{}: {e}",t.name))?;}
   let mut tasks=Vec::new();let mut tick=60_000;let mut watchdog=1;
   for ob in &self.obs{
@@ -64,7 +68,7 @@ impl Project{
    if kind!=Kind::Startup{tick=tick.min(ob.period_ms);}watchdog=watchdog.max(ob.watchdog_ms);
    tasks.push(Task::mixed(Config{ob:ob.number,kind,period:ms(ob.period_ms),priority:ob.priority,watchdog:ms(ob.watchdog_ms)},MixedProgram::new(calls)?));
   }
-  Runtime::new(m,Scheduler::new(tasks)?,VirtualIo,ms(tick),ms(watchdog))
+  Ok((m,Scheduler::new(tasks)?,ms(tick),ms(watchdog)))
  }
 }
 fn ms(n:u64)->Duration{Duration::from_millis(n)}
@@ -112,11 +116,11 @@ impl Import{
    _=>{let p=self.gx()?;Ok(Imported{blocks:p.programs.iter().map(|b|format!("{:?} {}",b.kind,b.name)).collect(),executable:p.programs.iter().map(|b|b.name.clone()).collect(),tags:p.devices.len()})}
   }
  }
- fn compile(&self)->Result<Cpu>{
+ fn compile_parts(&self)->Result<(Memory,Scheduler,Duration,Duration)>{
   let (m,program)=match self.kind{ImportKind::TiaXml|ImportKind::TiaZip=>{let p=self.tia()?;let mut m=p.load_memory()?;let program=p.compile_block(&self.selected,if self.instance_db.is_empty(){None}else{Some(self.instance_db.as_str())},&mut m,100000)?;(m,program)},
    _=>{let p=self.gx()?;let m=p.load_memory()?;let program=p.compile_program(&self.selected,&m,100000)?;(m,program)}};
   let s=Scheduler::new(vec![Task::mixed(Config{ob:1,kind:Kind::Main,period:ms(10),priority:1,watchdog:ms(100)},program)])?;
-  Runtime::new(m,s,VirtualIo,ms(10),ms(100))
+  Ok((m,s,ms(10),ms(100)))
  }
 }
 pub fn parse_input(v:&Value,text:&str)->Result<Value>{

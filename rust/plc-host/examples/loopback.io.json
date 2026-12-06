@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "links": [
+    {
+      "name": "Local test server",
+      "protocol": "tcp",
+      "role": "server",
+      "endpoint": "127.0.0.1:15010",
+      "period_ms": 20,
+      "timeout_ms": 200,
+      "lease_ms": 1000,
+      "failure": "zero",
+      "max_clients": 4,
+      "inputs": [
+        {
+          "tag": "Start",
+          "channel": "start"
+        },
+        {
+          "tag": "Stop",
+          "channel": "stop"
+        }
+      ],
+      "outputs": [
+        {
+          "tag": "Motor",
+          "channel": "motor"
+        }
+      ]
+    }
+  ]
+}

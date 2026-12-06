@@ -15,3 +15,6 @@ softplc-project = { path = "../plc-project" }
 softplc-platform = { path = "../plc-platform" }
 serde_json = "1"
 ctrlc = "3.4"
+
+serde = { version = "1", features = ["derive"] }
+serialport = { version = "4.7", default-features = false }

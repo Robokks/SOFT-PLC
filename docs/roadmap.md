@@ -96,3 +96,9 @@ Explicitly out of scope for Phase 1's ST subset (parser will reject these):
 - **Persistence**: retentive (`VAR RETAIN`) variables surviving a restart.
 - **HMI/Web UI**: a way to observe/force tag values without recompiling a
   program (out of scope until the above runtime pieces are solid).
+
+## Rust migration continuation after Batch 7
+
+See [Batch 8 — industrial runtime integration](batch8.md) for the proposed next
+roadmap and implemented headless connection configuration. The earlier phases
+above describe the preserved C++ baseline, not Rust completion status.

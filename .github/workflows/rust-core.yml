@@ -74,6 +74,8 @@ jobs:
           Copy-Item rust/plc-host/include/softplc_host.h portable/
           Copy-Item rust/plc-host/examples/motor.softplc.json portable/
           Copy-Item docs/labview-deployment.md portable/README.md
+          Copy-Item docs/batch8.md portable/connected-runtime.md
+          Copy-Item rust/plc-host/examples/loopback.io.json portable/
           python tests/check_windows_pe.py portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/portable_abi.py portable portable/motor.softplc.json

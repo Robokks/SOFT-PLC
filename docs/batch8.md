@@ -1,0 +1,73 @@
+# Batch 8 — industrial runtime integration
+
+Batch 7 passed CI; this continuation is proposed because no numbered Batch 8
+was defined in the original roadmap. Prioritize: (1) live communication
+integration in headless runtime, DLL and Studio; (2) interactive LAD/FBD/SFC
+editors; (3) FC/FB engineering and source call linking; (4) broader Siemens/GX
+project execution; (5) retentive data/restart; (6) OPC UA/HMI; (7) deployment
+qualification. Items remain open until their specific acceptance tests pass.
+
+## Item 1A — headless connected runtime
+
+The project compiler now yields common memory, scheduler and timing before
+choosing an I/O adapter. Existing offline Studio and ABI behavior is unchanged.
+The headless EXE accepts a separate, version-1 JSON I/O file:
+
+    softplc-runtime.exe motor.softplc.json --io loopback.io.json --scans 100
+
+Without --io the executable remains VirtualIo. The example binds only loopback
+and uses ZERO policy; it is a lab test, not a machine configuration. Continuous
+mode uses Ctrl+C for orderly STOP and best-effort disabled exchange. Non-loopback
+or serial I/O is gated by an explicit --allow-external true command-line option.
+Non-loopback gRPC requires TLS. Plain TCP/UDP/Modbus are unauthenticated and
+must be isolated. No physical equipment was operated in development or CI.
+
+Each link specifies name, protocol (tcp/udp/grpc/modbus_tcp/modbus_rtu), role
+(client/server), numeric endpoint (or serial), period_ms, timeout_ms, lease_ms,
+failure (fault/zero/hold), inputs and outputs. Server max_clients is optional
+(default 8, max 32), client port cannot be zero. At most eight links, 128 points
+each direction, unique input ownership across links. External writes are
+restricted to Input-area tags; outputs may map declared readable tags.
+No virtual --input overrides with network mode. Mapping order is explicit.
+
+JSON mappings: {"tag":"Start","channel":"start"}.
+Modbus mappings: {"tag":"Motor","area":"coil","address":0,"format":"bool"}.
+Areas coil/discrete/holding/input; zero-based addresses. Formats bool/u16/i16/
+i32/f32/i8/u8/i64/u64/f64/bcd16/bcd32/string, optional low_word_first and
+string_words for strings. Input STRING is not enabled. Modbus unit required.
+Optional handshake: {"request":100,"ack":101,"ready":102,"retries":0};
+retries client-only (0..5). RTU serial object has port, baud, parity
+(none/even/odd), stop_bits (1/2). One configured link per serial port.
+Existing RTU worker requires automatic RS485 direction. Physical serial
+behavior still needs verification.
+
+gRPC TLS object: client ca_file/domain and optional cert_file/key_file;
+server cert_file/key_file and optional client_ca_file. Both accept token_env
+(environment variable name, not a literal token). Relative PEM paths resolve
+relative to I/O configuration file. Missing or invalid credentials reject;
+TLS certificate/hostname validation handled by existing core. No plaintext
+fallback. Actual remote TLS configuration and real hardware require commissioning.
+
+All worker/socket operations are outside scan execution. Existing mailbox
+generation/lease logic, disabled first client exchange and fault/stop
+output masking apply. On startup FAULT policy can fault before a good
+exchange if a worker fails; no automatic RUN after fault. For read-only
+monitoring use HOLD if no remote writer is expected. Configuration validation
+rejects duplicate ownership before starting workers; if later worker setup
+fails already-created workers are dropped while the CPU is STOP. No output
+is enabled during configuration. Orderly shutdown masks output image and
+allows up to 2 seconds grace for a best-effort disabled exchange, then joins
+workers (driver timeout/retries may add time). It cannot guarantee remote
+zero after disconnect. Physical outputs require an independent device watchdog
+and safety interlocks; not a safety PLC.
+
+Tests run two real PLC runtimes over loopback TCP, UDP, gRPC and Modbus TCP,
+assert live input/output handoffs and STOP masking, reject invalid mappings,
+and exercise two simultaneous independent server links. No mock parser or
+transport is used in these tests. RTU and TLS core tests remain in workspace;
+this increment does not claim integrated physical serial/TLS qualification.
+
+Still open for Item 1: connected DLL API with explicit arming and lifecycle,
+Studio connection editor and online diagnostics, aggregate link health and
+startup readiness gating, serial port commissioning, secure end-to-end
+configuration test, communication interruption/endurance and package retest.
