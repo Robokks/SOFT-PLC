@@ -6,3 +6,4 @@ pub mod blocks;
 pub mod instructions;
 pub mod operations;
 pub mod control;
+pub mod vm;
