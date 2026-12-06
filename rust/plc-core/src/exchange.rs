@@ -8,6 +8,10 @@ pub struct Image{pub epoch:u64,pub enabled:bool,pub values:Vec<Value>,at:Instant
 struct Input{epoch:u64,values:Vec<Value>,good:bool,at:Instant,seq:u64,failure:Option<(u64,u64)>}
 struct Shared{epoch:AtomicU64,faulted:AtomicBool,policy:Failure,output:Mutex<Image>,input:Mutex<Input>,lease:Duration}
 pub struct ScanLink{shared:Arc<Shared>,inputs:Vec<TagId>,outputs:Vec<TagId>,zeros:Vec<Value>,policy:Failure,lease:Duration,seen:u64,seen_failure:Option<(u64,u64)>,created:Instant,last_good:Option<Instant>,active:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LinkState{Waiting,Fresh,Stale,Failed,Busy}
+#[derive(Clone,Copy,Debug)]
+pub struct LinkHealth{pub epoch:u64,pub state:LinkState,pub age_ms:Option<u64>,pub local_cpu_ready:bool}
 #[derive(Clone)]
 pub struct WorkerLink{shared:Arc<Shared>,input_types:Vec<Value>}
 fn same(a:&Value,b:&Value)->bool{std::mem::discriminant(a)==std::mem::discriminant(b)&&match b{Value::Real(x)=>x.is_finite(),Value::LReal(x)=>x.is_finite(),Value::String(s)=>s.len()<=254&&!s.contains('\0'),_=>true}}
@@ -21,6 +25,17 @@ pub fn link(m:&Memory,inputs:Vec<TagId>,outputs:Vec<TagId>,policy:Failure,lease:
  Ok((ScanLink{shared:shared.clone(),inputs,outputs,zeros:zeros.clone(),policy,lease,seen:0,seen_failure:None,created:now,last_good:None,active:false},WorkerLink{shared,input_types:zeros}))
 }
 impl WorkerLink{
+ /// Observation only: freshness of the published input mailbox, not a
+ /// guarantee of peer connectivity or remote device readiness.
+ pub fn health(&self)->LinkHealth{
+  let epoch=self.epoch();let local_cpu_ready=self.ready();
+  let (state,age_ms)=match self.shared.input.try_lock(){
+   Ok(i) if i.epoch!=epoch||i.seq==0=>(LinkState::Waiting,None),
+   Ok(i)=>{let age=i.at.elapsed();let state=if !i.good{LinkState::Failed}else if age>self.shared.lease{LinkState::Stale}else{LinkState::Fresh};(state,Some(age.as_millis().min(u64::MAX as u128)as u64))},
+   Err(TryLockError::WouldBlock)=>(LinkState::Busy,None),
+   Err(TryLockError::Poisoned(_))=>(LinkState::Failed,None),
+  };LinkHealth{epoch,state,age_ms,local_cpu_ready}
+ }
  pub fn types(&self)->Result<(Vec<Value>,Vec<Value>)>{let out=self.shared.output.lock().map_err(|_|"output mailbox poisoned")?;Ok((self.input_types.clone(),out.values.iter().map(Value::zero).collect()))}
  pub fn ready(&self)->bool{!self.shared.faulted.load(Ordering::Acquire)}
  pub fn failure_policy(&self)->Failure{self.shared.policy}

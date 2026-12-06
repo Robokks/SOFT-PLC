@@ -63,3 +63,15 @@ remain valid for the entire call and not overlap. ABI tests run against
 actual compiled DLL via ctypes; actual LabVIEW CLFN execution and physical
 Windows target validation remain required. Unsigned package, no claim of
 safety PLC certification or production readiness.
+
+## Connected I/O (additive ABI v1)
+Use softplc_create_connected(project_path,project_len,io_path,io_len,
+allow_external,&handle) in place of create; all lengths are UTF-8 bytes,
+allow_external is U32 0 for loopback only or 1 for explicitly permitted
+non-loopback/serial I/O. Workers start in STOP. Connected mode rejects host
+input writes and STEP; use mapped protocol inputs and standard scan/read
+functions. Diagnostics JSON includes endpoints and mailbox freshness, not
+remote readiness. STOP masks local outputs; remote zero is best effort and
+requires an independent watchdog. Destroy joins workers, which can block
+for configured timeouts; call outside the timed scan loop. See connected-
+runtime.md for mappings and TLS setup. Offline create remains unchanged.

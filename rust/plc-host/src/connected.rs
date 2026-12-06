@@ -106,7 +106,7 @@ fn serial_wire(s:&Serial)->Result<(serial::SerialWire,u8)>{
 enum Worker{Json(json_io::Worker),Listener(json_io::Listener),Grpc(grpc_io::GrpcServer),Modbus(modbus::Worker),ModbusListener(modbus_server::TcpServer),SerialListener(serial::RtuServer)}
 #[derive(Clone,Debug)]
 pub struct Endpoint{pub name:String,pub protocol:Protocol,pub role:Role,pub address:Option<SocketAddr>}
-pub struct Connected{pub cpu:NetworkCpu,pub endpoints:Vec<Endpoint>,workers:Vec<Worker>,grace:Duration}
+pub struct Connected{pub cpu:NetworkCpu,pub endpoints:Vec<Endpoint>,workers:Vec<Worker>,monitors:Vec<WorkerLink>,grace:Duration}
 impl Connected{
  pub fn build(project:&Project,config:&Config,allow_external:bool)->Result<Self>{
   let (m,s,period,watchdog)=project.compile_parts()?;
@@ -140,15 +140,17 @@ impl Connected{
    grace=grace.max(ms(l.period_ms.saturating_add(l.timeout_ms)).min(Duration::from_secs(2)));
   }
   let cpu=Runtime::new(m,s,Links::new(scans)?,period,watchdog)?;
-  let mut result=Self{cpu,endpoints:vec![],workers:vec![],grace};
+  let mut result=Self{cpu,endpoints:vec![],workers:vec![],monitors:vec![],grace};
   for (l,w) in config.links.iter().zip(links){
+   result.monitors.push(w.clone());
    let (worker,address)=start(l,w).map_err(|e|format!("connection {}: {e}",l.name))?;
    result.workers.push(worker);result.endpoints.push(Endpoint{name:l.name.clone(),protocol:l.protocol,role:l.role,address});
   }Ok(result)
  }
+ pub fn health(&self)->Vec<exchange::LinkHealth>{self.monitors.iter().map(WorkerLink::health).collect()}
  /// Stop masks mapped output image immediately; the network cannot retract a
  /// frame in flight. Keep workers alive briefly for best-effort disable.
- pub fn shutdown(&mut self)->Result<()>{let r=self.cpu.stop();if !self.workers.is_empty(){std::thread::sleep(self.grace);self.workers.clear();}r}
+ pub fn shutdown(&mut self)->Result<()>{let r=self.cpu.stop();if !self.workers.is_empty(){std::thread::sleep(self.grace);self.workers.clear();self.monitors.clear();}r}
 }
 impl Drop for Connected{fn drop(&mut self){let _=self.cpu.stop();}}
 fn start(l:&Link,w:WorkerLink)->Result<(Worker,Option<SocketAddr>)>{

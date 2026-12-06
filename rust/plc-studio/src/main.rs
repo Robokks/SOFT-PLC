@@ -3,30 +3,30 @@ use eframe::egui::{self,Color32,RichText};
 use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported},worker::{Worker,Command,Snapshot}};
 use softplc_core::runtime::State;
 use std::{path::Path,time::Duration};
-struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32}
-#[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics}
+struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32,io_enabled:bool,io_path:String,allow_external:bool}
+#[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics,Communication}
 impl Studio{
- fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0,core:None,realtime:false,fifo_priority:1}}
+ fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0,core:None,realtime:false,fifo_priority:1,io_enabled:false,io_path:String::new(),allow_external:false}}
  fn command(&mut self,c:Command){if let Err(e)=self.worker.send(c){self.notice=e;}}
- fn changed(&mut self){self.dirty=true;self.imported=None;}
+ fn changed(&mut self){self.dirty=true;self.imported=None;self.allow_external=false;}
  fn file_result(&mut self,r:Result<(),String>,success:&str){self.notice=r.err().unwrap_or_else(||success.into());}
  fn toolbar(&mut self,ui:&mut egui::Ui,s:&Snapshot){
   ui.horizontal_wrapped(|ui|{
    ui.heading("SOFT PLC");ui.label(RichText::new("ENGINEERING STUDIO").small().strong());ui.separator();
-   ui.colored_label(Color32::from_rgb(238,176,75),"OFFLINE SIMULATION");
+   ui.colored_label(Color32::from_rgb(238,176,75),if s.connected{"CONNECTED I/O"}else{"OFFLINE SIMULATION"});
    let color=match s.state{State::Run=>Color32::GREEN,State::Stop=>Color32::LIGHT_GRAY,State::Fault=>Color32::LIGHT_RED};
    ui.colored_label(color,format!("{:?}",s.state).to_uppercase());if self.dirty{ui.label("Unbuilt changes");}
-   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Build")).clicked(){match self.worker.send(Command::Build(self.project.clone())){Ok(())=>{self.dirty=false;self.notice="Build submitted".into();},Err(e)=>self.notice=e}}
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Build")).clicked(){match self.worker.send(if self.io_enabled{Command::BuildConnected{project:self.project.clone(),path:self.io_path.clone().into(),allow_external:self.allow_external}}else{Command::Build(self.project.clone())}){Ok(())=>{self.dirty=false;self.notice="Build submitted".into();},Err(e)=>self.notice=e}}
    if ui.add_enabled(s.loaded&&!self.dirty&&s.state==State::Stop,egui::Button::new("RUN")).clicked(){self.command(Command::Run);}
    if ui.add_enabled(s.loaded,egui::Button::new("STOP")).clicked(){self.command(Command::Stop);}
    if ui.add_enabled(s.loaded&&s.state!=State::Run,egui::Button::new("RESET")).clicked(){self.command(Command::Reset);}
-   if ui.add_enabled(s.loaded&&!self.dirty&&s.state==State::Stop,egui::Button::new("Single scan")).clicked(){self.command(Command::Step);}
+   if ui.add_enabled(s.loaded&&!s.connected&&!self.dirty&&s.state==State::Stop,egui::Button::new("Single scan")).clicked(){self.command(Command::Step);}
   });
   ui.horizontal(|ui|{
    ui.label("Project file");ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(310.0));
-   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Open")).clicked(){match Project::load(Path::new(&self.path)){Ok(p)=>{self.project=p;self.ob=0;self.net=0;self.changed();self.notice="Project loaded; build required".into();},Err(e)=>self.notice=e}}
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Open")).clicked(){match Project::load(Path::new(&self.path)){Ok(p)=>{self.project=p;self.ob=0;self.net=0;self.io_enabled=false;self.io_path.clear();self.changed();self.notice="Project loaded; build required".into();},Err(e)=>self.notice=e}}
    if ui.button("Save as new file").clicked(){let r=self.project.save(Path::new(&self.path));self.file_result(r,"Saved project");}
-   if ui.add_enabled(s.state!=State::Run,egui::Button::new("New")).clicked(){self.project=Project::default();self.ob=0;self.net=0;self.changed();}
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("New")).clicked(){self.project=Project::default();self.ob=0;self.net=0;self.io_enabled=false;self.io_path.clear();self.changed();}
   });
  }
  fn explorer(&mut self,ui:&mut egui::Ui,running:bool){
@@ -51,7 +51,7 @@ impl Studio{
    for db in dbs{ui.label(format!("DB{db}"));}
    ui.selectable_value(&mut self.tab,Tab::Tags,format!("PLC tags ({})",self.project.tags.len()));
   }
-  ui.separator();ui.selectable_value(&mut self.tab,Tab::Watch,"Watch table");ui.selectable_value(&mut self.tab,Tab::Diagnostics,"CPU diagnostics");ui.selectable_value(&mut self.tab,Tab::Import,"Vendor import");
+  ui.separator();ui.selectable_value(&mut self.tab,Tab::Watch,"Watch table");ui.selectable_value(&mut self.tab,Tab::Diagnostics,"CPU diagnostics");ui.selectable_value(&mut self.tab,Tab::Communication,"Communication");ui.selectable_value(&mut self.tab,Tab::Import,"Vendor import");
  }
  fn program(&mut self,ui:&mut egui::Ui){
   if self.project.import.is_some(){ui.label("Imported blocks are read-only in this version. Select a block in Import.");return;}
@@ -115,13 +115,40 @@ impl Studio{
   ui.horizontal(|ui|{ui.label("Selected block");self.dirty|=ui.text_edit_singleline(&mut i.selected).changed();});
   ui.horizontal(|ui|{ui.label("Instance DB (TIA FB only)");self.dirty|=ui.text_edit_singleline(&mut i.instance_db).changed();});
  }
+ fn communication(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+  ui.heading("Native communication");
+  ui.label("Use the same version-1 I/O JSON as the headless runtime and DLL. Build opens workers in STOP; RUN is a separate command.");
+  ui.add_enabled_ui(s.state!=State::Run,|ui|{
+   if ui.checkbox(&mut self.io_enabled,"Use connected I/O for next Build").changed(){self.dirty=true;self.allow_external=false;}
+   ui.add_enabled_ui(self.io_enabled,|ui|{
+    ui.horizontal_wrapped(|ui|{ui.label("I/O configuration path");if ui.add(egui::TextEdit::singleline(&mut self.io_path).desired_width(380.0)).changed(){self.dirty=true;self.allow_external=false;}});
+    if ui.checkbox(&mut self.allow_external,"Explicitly permit non-loopback endpoints / physical serial ports").changed(){self.dirty=true;}
+    ui.colored_label(Color32::LIGHT_RED,"External I/O can command equipment on RUN. Use independent safety interlocks and a remote watchdog. No safety PLC certification.");
+   });
+   if ui.add_enabled(s.connected,egui::Button::new("Disconnect workers")).clicked(){self.command(Command::Disconnect);self.dirty=true;self.allow_external=false;self.io_enabled=false;}
+  });
+  ui.separator();
+  ui.label("TCP / UDP / gRPC / Modbus TCP / Modbus RTU — client and server. TLS options and register/tag mappings are in the configuration file.");
+  ui.label("External permission is session-only, not stored in project JSON. Editing the path or opening a project clears it.");
+  ui.separator();ui.heading("Loaded connections");
+  if s.connections.is_empty(){ui.label("No connected workers loaded.");}
+  egui::ScrollArea::vertical().show(ui,|ui|{
+   for c in &s.connections{ui.group(|ui|{
+    ui.strong(&c.endpoint.name);
+    ui.label(format!("{:?} / {:?} — {}",c.endpoint.protocol,c.endpoint.role,c.endpoint.address.map(|a|a.to_string()).unwrap_or_else(||"Serial".into())));
+    ui.label(format!("Input mailbox: {:?} | age: {} ms | epoch: {} | local CPU not faulted: {}",c.health.state,c.health.age_ms.map(|n|n.to_string()).unwrap_or_else(||"—".into()),c.health.epoch,c.health.local_cpu_ready));
+   });}
+  });
+  ui.label("Mailbox freshness is not proof of peer connectivity, device readiness or safe output state.");
+ }
  fn watch(&mut self,ui:&mut egui::Ui,s:&Snapshot){
   ui.heading("Watch table");ui.horizontal(|ui|{ui.label("Filter");ui.text_edit_singleline(&mut self.filter);ui.label(format!("{} tags",s.tags.len()));});
-  ui.horizontal(|ui|{ui.label("Simulated input");egui::ComboBox::from_id_salt("input_tag").selected_text(&self.input_name).show_ui(ui,|ui|{for t in s.tags.iter().filter(|t|t.input){ui.selectable_value(&mut self.input_name,t.name.clone(),&t.name);}});
+  if s.connected{ui.label("Connected input tags are read-only. Values are supplied by configured I/O workers.");}
+  ui.add_enabled_ui(!s.connected,|ui|{ui.horizontal(|ui|{ui.label("Simulated input");egui::ComboBox::from_id_salt("input_tag").selected_text(&self.input_name).show_ui(ui,|ui|{for t in s.tags.iter().filter(|t|t.input){ui.selectable_value(&mut self.input_name,t.name.clone(),&t.name);}});
    ui.text_edit_singleline(&mut self.input_value);if ui.add_enabled(s.loaded&&!self.dirty&&!self.input_name.is_empty(),egui::Button::new("Apply")).clicked(){self.command(Command::Input(self.input_name.clone(),self.input_value.clone()));}
-  });
+  });});
   let filter=self.filter.to_lowercase();let rows:Vec<_>=s.tags.iter().filter(|t|t.name.to_lowercase().contains(&filter)).collect();
-  egui::ScrollArea::vertical().show_rows(ui,24.0,rows.len(),|ui,range|{for r in range{let t=rows[r];ui.horizontal(|ui|{ui.add_sized([220.0,22.0],egui::Label::new(&t.name));ui.label(format!("{:?}",t.value));if t.input{ui.label("SIM INPUT");}});}});
+  egui::ScrollArea::vertical().show_rows(ui,24.0,rows.len(),|ui,range|{for r in range{let t=rows[r];ui.horizontal(|ui|{ui.add_sized([220.0,22.0],egui::Label::new(&t.name));ui.label(format!("{:?}",t.value));if t.input{ui.label(if s.connected{"INPUT"}else{"SIM INPUT"});}});}});
  }
 }
 impl eframe::App for Studio{
@@ -131,8 +158,8 @@ impl eframe::App for Studio{
   egui::SidePanel::left("explorer").resizable(true).default_width(235.0).show(ctx,|ui|self.explorer(ui,s.state==State::Run));
   egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(&s.message);if !self.notice.is_empty(){ui.separator();ui.label(&self.notice);}ui.separator();ui.label(format!("Scans {} | last {} us",s.cycles,s.scan_us));});});
   egui::CentralPanel::default().show(ctx,|ui|{
-   ui.horizontal(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
-   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Scan us — last {} | min {} | mean {} | max {}",s.scan_us,s.min_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_us,s.max_us));
+   ui.horizontal(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics"),(Tab::Communication,"Communication")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
+   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Communication=>self.communication(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Scan us — last {} | min {} | mean {} | max {}",s.scan_us,s.min_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_us,s.max_us));
     ui.label(format!("Wake lateness us — last {} | min {} | mean {} | max {}",s.jitter_us,s.min_jitter_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_jitter_us,s.max_jitter_us));
     ui.label(format!("Wake samples {} | execution overruns {} | missed releases {} | coalescing events {}",s.wake_samples,s.overruns,s.missed_releases,s.resyncs));
     ui.separator();ui.heading("Scan thread scheduling");
@@ -147,7 +174,7 @@ impl eframe::App for Studio{
      #[cfg(target_os="linux")]ui.colored_label(Color32::LIGHT_RED,"SCHED_FIFO can starve ordinary tasks. Use a dedicated non-system CPU and low priority.");
      ui.label("Requires OS permission. Failed requests prevent RUN; default scheduling is unchanged.");
      if ui.button("Apply for next RUN").clicked(){self.command(Command::Configure(softplc_platform::Config{core:self.core,realtime:self.realtime,fifo_priority:self.fifo_priority}));}
-    });if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label("Communication: disconnected — offline simulation only. No TCP/UDP/gRPC/Modbus endpoint is opened.");}}
+    });if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label(if s.connected{"Communication: configured native workers; see Communication tab for mailbox status."}else{"Communication: disconnected — offline simulation."});}}
   });
   if self.smoke{self.frames+=1;if self.frames>=3{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}}
  }

@@ -75,3 +75,29 @@ configuration test, communication interruption/endurance and package retest.
 ## Item 1B — connected DLL entry point
 
 The additive softplc_create_connected export accepts project and I/O config UTF-8 paths and an explicit 0/1 external permission. Existing ABI version and offline exports are unchanged. Caller drives softplc_scan at the configured cadence; no autonomous scan thread is started. Connected handles reject all host input writes and STEP. Diagnostics include configured endpoint metadata, not measured link health. Destroy removes the handle before waiting for worker shutdown; STOP retains workers for restart. Do not unload the DLL with live handles. Create is a configuration operation and may block other registry calls; do not create during a time-critical scan. Physical output disable remains best effort. LabVIEW CLFN hardware validation remains outstanding.
+
+## Item 1B/1C — connected DLL and Engineering Studio
+The additive ABI v1 `softplc_create_connected` accepts project path, I/O
+configuration path, external opt-in (0/1), and U64 output handle. Standard
+RUN/STOP/RESET/scan/read APIs work unchanged. Connected instances disallow host
+input writes and STEP. Destruction stops and joins network workers outside
+the handle registry lock. Release ctypes smoke tests the exported function
+with actual TCP exchange, not just Rust unit calls.
+
+Studio's Communication tab selects the same version-1 I/O file as the CLI
+and DLL. Build opens configured workers in STOP; RUN is a separate command.
+Non-loopback/serial permission is an explicit session-only checkbox, cleared
+when project or I/O path changes. All five protocols reuse Connected; no
+second transport stack. Watch values are read-only in connected mode,
+STEP disabled. STOP before disconnect/rebuild; disconnect joins workers and
+invalidates the executable. Failed build cannot run stale logic. Closing
+Studio stops the CPU, restores OS scheduling and joins workers.
+Both DLL and Studio expose endpoint metadata and nonblocking input-mailbox
+health (Waiting/Fresh/Stale/Failed/Busy, age, epoch, local CPU fault status).
+Fresh mailbox data is not proof of remote connectivity or physical readiness;
+no automatic startup readiness gate is added in this increment. Studio uses
+a config file path rather than a graphical per-register mapping editor.
+Regression tests exercise real Studio worker TCP handoff and lifecycle,
+external opt-in rejection, and return to offline simulation. Physical serial,
+remote TLS commissioning, independent device watchdog, and extended outage/
+endurance qualification remain separate. No physical equipment was operated.

@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+softplc-host = { path = "../plc-host" }
 softplc-project = { path = "../plc-project" }
 softplc-core = { path = "../plc-core" }
 softplc-platform = { path = "../plc-platform" }

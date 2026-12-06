@@ -17,7 +17,7 @@ impl Instance{
  fn batch(&mut self,s:&str)->Result<()>{match self{Self::Offline(c)=>write_batch(c,s),Self::Connected(_)=>Err("host writes disabled for connected runtime".into())}}
  fn state(&self)->u32{match self{Self::Offline(c)=>state(c),Self::Connected(c)=>state(&c.cpu)}}
  fn snapshot(&self)->J{match self{Self::Offline(c)=>snapshot(c),Self::Connected(c)=>snapshot(&c.cpu)}}
- fn diagnostics(&self)->J{match self{Self::Offline(c)=>diagnostics(c),Self::Connected(c)=>{let mut d=diagnostics(&c.cpu);d["connections"]=json!(c.endpoints.iter().map(|e|json!({"name":e.name,"protocol":format!("{:?}",e.protocol),"role":format!("{:?}",e.role),"address":e.address.map(|a|a.to_string())})).collect::<Vec<_>>());d}}}
+ fn diagnostics(&self)->J{match self{Self::Offline(c)=>diagnostics(c),Self::Connected(c)=>{let mut d=diagnostics(&c.cpu);d["connections"]=json!(c.endpoints.iter().zip(c.health()).map(|(e,h)|json!({"name":e.name,"protocol":format!("{:?}",e.protocol),"role":format!("{:?}",e.role),"address":e.address.map(|a|a.to_string()),"mailbox_state":format!("{:?}",h.state),"age_ms":h.age_ms,"epoch":h.epoch,"local_cpu_ready":h.local_cpu_ready})).collect::<Vec<_>>());d}}}
 }
 struct Registry{next:u64,cpus:BTreeMap<u64,Instance>}
 static REGISTRY:OnceLock<Mutex<Registry>>=OnceLock::new();

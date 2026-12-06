@@ -46,3 +46,38 @@ fn wait(w:&Worker,f:impl Fn(&softplc_studio::worker::Snapshot)->bool){let start=
  let s=w.snapshot();assert!(s.min_us.unwrap()<=s.mean_us&&s.mean_us<=s.max_us);
  w.send(Command::Stop).unwrap();wait(&w,|s|s.state==State::Stop&&!s.scheduling_active);
 }
+
+#[test]fn connected_studio_worker_actual_tcp_lifecycle(){
+ use softplc_host::connected::{Config,Connected};
+ use serde_json::json;
+ let w=Worker::new();let path=temp();
+ let server=json!({"version":1,"links":[{"name":"studio","protocol":"tcp","role":"server","endpoint":"127.0.0.1:0","period_ms":10,"timeout_ms":100,"lease_ms":1000,"failure":"zero","inputs":[{"tag":"Start","channel":"command"}],"outputs":[{"tag":"Motor","channel":"feedback"}]}]});
+ std::fs::write(&path,serde_json::to_vec(&server).unwrap()).unwrap();
+ w.send(Command::BuildConnected{project:Project::default(),path:path.clone(),allow_external:false}).unwrap();
+ wait(&w,|s|s.loaded&&s.connected&&s.connections.len()==1);
+ let endpoint=w.snapshot().connections[0].endpoint.address.unwrap();
+ assert_eq!(w.snapshot().state,State::Stop);
+ w.send(Command::Step).unwrap();wait(&w,|s|s.message.contains("STEP unavailable"));
+ w.send(Command::Input("Start".into(),"TRUE".into())).unwrap();wait(&w,|s|s.message.contains("host writes disabled"));
+ let mut p=Project::default();p.obs[0].networks[0].source="Motor := TRUE;".into();
+ let config:Config=serde_json::from_value(json!({"version":1,"links":[{"name":"client","protocol":"tcp","role":"client","endpoint":endpoint.to_string(),"period_ms":10,"timeout_ms":100,"lease_ms":1000,"failure":"zero","inputs":[{"tag":"Start","channel":"feedback"}],"outputs":[{"tag":"Motor","channel":"command"}]}]})).unwrap();
+ let mut c=Connected::build(&p,&config,false).unwrap();
+ w.send(Command::Run).unwrap();wait(&w,|s|s.state==State::Run);c.cpu.start().unwrap();
+ let deadline=Instant::now()+Duration::from_secs(5);
+ loop{c.cpu.run_due().unwrap();let s=w.snapshot();if s.tags.iter().any(|t|t.name=="Motor"&&t.value==Value::Bool(true))&&softplc_host::get(&c.cpu,"Start").unwrap()==&Value::Bool(true){break;}assert!(Instant::now()<deadline,"{:?}",s);std::thread::sleep(Duration::from_millis(3));}
+ w.send(Command::Disconnect).unwrap();wait(&w,|s|s.message.contains("STOP before disconnect"));
+ w.send(Command::Stop).unwrap();wait(&w,|s|s.state==State::Stop&&s.tags.iter().any(|t|t.name=="Motor"&&t.value==Value::Bool(false)));
+ w.send(Command::Reset).unwrap();wait(&w,|s|s.message=="CPU reset");
+ w.send(Command::Disconnect).unwrap();wait(&w,|s|!s.loaded&&!s.connected);
+ c.shutdown().unwrap();
+ // Rebuild offline and prove virtual input behavior is unchanged.
+ w.send(Command::Build(Project::default())).unwrap();wait(&w,|s|s.loaded&&!s.connected);
+ w.send(Command::Input("Start".into(),"TRUE".into())).unwrap();wait(&w,|s|s.message=="Input Start updated");
+ std::fs::remove_file(path).unwrap();
+}
+#[test]fn connected_build_rejects_external_without_opt_in_and_invalidates_old_cpu(){
+ let w=Worker::new();w.send(Command::Build(Project::default())).unwrap();wait(&w,|s|s.loaded);
+ let path=temp();std::fs::write(&path,r#"{"version":1,"links":[{"name":"bad","protocol":"tcp","role":"server","endpoint":"0.0.0.0:0","period_ms":10,"timeout_ms":100,"lease_ms":1000,"failure":"zero","inputs":[],"outputs":[{"tag":"Motor","channel":"motor"}]}]}"#).unwrap();
+ w.send(Command::BuildConnected{project:Project::default(),path:path.clone(),allow_external:false}).unwrap();wait(&w,|s|!s.loaded&&s.message.contains("external endpoint"));
+ w.send(Command::Run).unwrap();wait(&w,|s|s.message.contains("build first"));std::fs::remove_file(path).unwrap();
+}

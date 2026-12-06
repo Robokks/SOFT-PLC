@@ -116,3 +116,55 @@ assert data["diagnostics"]["cycles"]==3
 assert data["tags"]["Motor"] is True
 assert data["tags"]["ActualSpeed"]==42
 print("Release ABI and portable runtime smoke passed")
+
+# Additive connected ABI export: exercise the actual packaged DLL over
+# framed TCP, with a new disabled session and a real VM output handoff.
+import socket, struct, tempfile
+connected_create=bind("create_connected",[P,U32,P,U32,U32,C.POINTER(U64)])
+with tempfile.TemporaryDirectory() as d:
+    cfg=pathlib.Path(d)/"io.json"
+    config={"version":1,"links":[{"name":"abi-loopback","protocol":"tcp","role":"server","endpoint":"127.0.0.1:0","period_ms":10,"timeout_ms":200,"lease_ms":1000,"failure":"zero","inputs":[{"tag":"Start","channel":"start"}],"outputs":[{"tag":"Motor","channel":"motor"}]}]}
+    cfg.write_text(json.dumps(config),encoding="utf-8")
+    p=str(project).encode("utf-8"); q=str(cfg).encode("utf-8")
+    h=U64()
+    assert connected_create(p,len(p),q,len(q),2,C.byref(h))<0 and h.value==0
+    assert connected_create(p,len(p),q,len(q),0,C.byref(h))==0, text(err)
+    h=h.value
+    try:
+        assert write(h,"Start",1)<0
+        assert step(h)<0
+        info=json.loads(text(diag,h))["connections"][0]
+        assert info["name"]=="abi-loopback"
+        addr,port=info["address"].rsplit(":",1)
+        assert start(h)==0 and scan(h)==0
+        with socket.create_connection((addr,int(port)),timeout=2) as sock:
+            def receive(n):
+                b=b""
+                while len(b)<n:
+                    x=sock.recv(n-len(b))
+                    assert x, "unexpected socket EOF"
+                    b+=x
+                return b
+            def exchange(seq,enabled,value):
+                msg=json.dumps({"version":1,"session":"b"*32,"seq":seq,"outputs_enabled":enabled,"lease_ms":1000,"outputs":{"start":value}}).encode()
+                sock.sendall(struct.pack(">I",len(msg))+msg)
+                n=struct.unpack(">I",receive(4))[0]
+                assert 0<n<=65536
+                reply=json.loads(receive(n))
+                assert reply["ack"]==seq
+                return reply
+            assert exchange(1,False,False)["inputs"]["motor"] is False
+            exchange(2,True,True)
+            deadline=time.monotonic()+3
+            while read(h,"Motor")==0:
+                assert time.monotonic()<deadline
+                assert scan(h) in (0,1)
+                time.sleep(.005)
+            assert exchange(3,True,True)["inputs"]["motor"] is True
+            assert stop(h)==0 and read(h,"Motor")==0
+            assert exchange(4,False,False)["outputs_enabled"] is False
+        assert reset(h)==0
+    finally:
+        assert destroy(h)==0
+    assert destroy(h)<0
+print("Connected release ABI loopback smoke passed")
