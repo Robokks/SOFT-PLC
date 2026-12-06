@@ -8,3 +8,5 @@ pub mod operations;
 pub mod control;
 pub mod vm;
 pub mod st;
+
+pub mod lad;
