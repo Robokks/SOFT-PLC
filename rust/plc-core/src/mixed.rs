@@ -67,6 +67,11 @@ pub struct Call{
 }
 impl Call{
  pub fn network(name:&str,body:Body,m:&Memory)->Result<Self>{Self::build(name,Kind::Network,body,vec![],Ports::default(),m)}
+ /// Imported embedded FB call: storage belongs to its enclosing instance
+ /// DB. The importer validates the exact field subtree and unique ownership.
+ pub fn embedded(name:&str,body:Body,ports:Ports,m:&Memory)->Result<Self>{
+  Self::build(name,Kind::Network,body,vec![],ports,m)
+ }
  /// FC locals are explicit Area::Local tags, reinitialized on every entry.
  /// Input destinations and output sources must belong to that local frame.
  pub fn fc(name:&str,body:Body,locals:Vec<(TagId,Value)>,ports:Ports,m:&Memory)->Result<Self>{

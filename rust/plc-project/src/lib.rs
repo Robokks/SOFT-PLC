@@ -34,10 +34,17 @@ pub enum ObKind{Main,Startup,Cyclic}
 pub struct Ob{pub number:u32,pub kind:ObKind,pub period_ms:u64,pub priority:u8,pub watchdog_ms:u64,pub networks:Vec<Network>}
 impl Ob{pub fn main()->Self{Self{number:1,kind:ObKind::Main,period_ms:10,priority:1,watchdog_ms:100,networks:vec![Network::new()]}}}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
-pub enum ImportKind{TiaXml,TiaZip,GxXml,GxCsv}
+pub enum ImportKind{TiaXml,TiaZip,GxXml,GxCsv,GxZip}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Import{pub kind:ImportKind,pub path:String,pub selected:String,pub instance_db:String,pub hex_xy:bool,pub timer_base_ms:u32}
+pub struct Import{pub kind:ImportKind,pub path:String,pub selected:String,pub instance_db:String,pub hex_xy:bool,pub timer_base_ms:u32,
+ #[serde(default)]pub tia_schedule:Vec<ImportedOb>,
+ #[serde(default)]pub gx_series:gx::Series,
+ #[serde(default)]pub gx_ranges:Option<gx::DeviceRanges>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedOb{pub number:u32,pub kind:ObKind,pub period_ms:u64,pub priority:u8,pub watchdog_ms:u64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project{pub version:u32,pub name:String,pub tags:Vec<Tag>,pub obs:Vec<Ob>,pub import:Option<Import>,#[serde(default)]pub blocks:Vec<BlockDefinition>}
@@ -114,14 +121,23 @@ fn chart(source:&str,m:&Memory,depth:usize)->Result<sfc::Chart>{
 pub struct Imported{pub blocks:Vec<String>,pub executable:Vec<String>,pub tags:usize}
 impl Import{
  fn tia(&self)->Result<TiaProject>{match self.kind{ImportKind::TiaZip=>{let f=fs::File::open(&self.path).map_err(|e|e.to_string())?;TiaProject::from_zip(f)},_=>TiaProject::from_files(&[Path::new(&self.path)])}}
- fn gx(&self)->Result<GxProject>{let mut c=gx::Config::new(if self.hex_xy{gx::XyRadix::Hexadecimal}else{gx::XyRadix::Octal});c.timers.timer_base_ms=self.timer_base_ms;let b=read_limited(Path::new(&self.path))?;match self.kind{ImportKind::GxXml=>GxProject::from_xml_bytes(&b,c),_=>GxProject::from_csv("MAIN",&b,c)}}
+ fn gx(&self)->Result<GxProject>{let mut c=gx::Config::new(if self.hex_xy{gx::XyRadix::Hexadecimal}else{gx::XyRadix::Octal});c=c.with_series(self.gx_series);if let Some(r)=self.gx_ranges{c=c.with_ranges(r);}c.timers.timer_base_ms=self.timer_base_ms;
+ if self.kind==ImportKind::GxZip{return GxProject::from_export_zip(fs::File::open(&self.path).map_err(|e|e.to_string())?,c);}
+ let b=read_limited(Path::new(&self.path))?;match self.kind{ImportKind::GxXml=>GxProject::from_xml_bytes(&b,c),_=>GxProject::from_csv("MAIN",&b,c)}}
  pub fn inspect(&self)->Result<Imported>{
   match self.kind{ImportKind::TiaXml|ImportKind::TiaZip=>{let p=self.tia()?;let full=|b:&softplc_core::tia::Block|if b.namespace.is_empty(){b.name.clone()}else{format!("{}.{}",b.namespace,b.name)};
-   Ok(Imported{blocks:p.blocks.iter().map(|b|format!("{:?} {} ({})",b.kind,full(b),b.number)).collect(),executable:p.blocks.iter().filter(|b|matches!(b.kind,softplc_core::tia::BlockKind::Ob|softplc_core::tia::BlockKind::Fc|softplc_core::tia::BlockKind::Fb)).map(full).collect(),tags:p.tags.len()})},
+   Ok(Imported{blocks:p.blocks.iter().map(|b|format!("{:?} {} ({})",b.kind,full(b),b.number)).chain(p.udts.iter().map(|u|format!("UDT {}{}",if u.namespace.is_empty(){String::new()}else{format!("{}.",u.namespace)},u.name))).collect(),executable:p.blocks.iter().filter(|b|matches!(b.kind,softplc_core::tia::BlockKind::Ob|softplc_core::tia::BlockKind::Fc|softplc_core::tia::BlockKind::Fb)).map(full).collect(),tags:p.tags.len()})},
    _=>{let p=self.gx()?;Ok(Imported{blocks:p.programs.iter().map(|b|format!("{:?} {}",b.kind,b.name)).collect(),executable:p.programs.iter().map(|b|b.name.clone()).collect(),tags:p.devices.len()})}
   }
  }
  fn compile_parts(&self)->Result<(Memory,Scheduler,Duration,Duration)>{
+  if !self.tia_schedule.is_empty(){
+   if !matches!(self.kind,ImportKind::TiaXml|ImportKind::TiaZip)||!self.instance_db.is_empty(){return Err("OB schedule requires TIA project without selected instance DB".into());}
+   let configs:Vec<_>=self.tia_schedule.iter().map(|o|Config{ob:o.number,kind:match o.kind{ObKind::Main=>Kind::Main,ObKind::Startup=>Kind::Startup,ObKind::Cyclic=>Kind::Cyclic},period:ms(o.period_ms),priority:o.priority,watchdog:ms(o.watchdog_ms)}).collect();
+   let tick=configs.iter().filter(|c|c.kind!=Kind::Startup).map(|c|c.period).min().ok_or("no scan OB")?;
+   let watchdog=configs.iter().map(|c|c.watchdog).max().ok_or("empty schedule")?;
+   let (m,s)=self.tia()?.compile_schedule(&configs,100000)?;return Ok((m,s,tick,watchdog));
+  }
   let (m,program)=match self.kind{ImportKind::TiaXml|ImportKind::TiaZip=>{let p=self.tia()?;let mut m=p.load_memory()?;let program=p.compile_block(&self.selected,if self.instance_db.is_empty(){None}else{Some(self.instance_db.as_str())},&mut m,100000)?;(m,program)},
    _=>{let p=self.gx()?;let m=p.load_memory()?;let program=p.compile_program(&self.selected,&m,100000)?;(m,program)}};
   let s=Scheduler::new(vec![Task::mixed(Config{ob:1,kind:Kind::Main,period:ms(10),priority:1,watchdog:ms(100)},program)])?;

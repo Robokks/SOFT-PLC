@@ -87,7 +87,9 @@ pub struct Network{pub id:String,pub language:NetworkLanguage,pub source_xml:Str
 #[derive(Clone,Debug)]
 pub struct Block{pub name:String,pub number:u32,pub kind:BlockKind,pub namespace:String,pub language:NetworkLanguage,pub layout:Option<String>,pub instance_of:Option<String>,pub secondary_type:Option<String>,pub variables:Vec<Variable>,pub networks:Vec<Network>,pub source_file:String}
 #[derive(Clone,Debug,Default)]
-pub struct TiaProject{pub versions:Vec<String>,pub blocks:Vec<Block>,pub tags:Vec<Variable>,pub warnings:Vec<String>}
+pub struct TiaProject{pub udts:Vec<Udt>,pub versions:Vec<String>,pub blocks:Vec<Block>,pub tags:Vec<Variable>,pub warnings:Vec<String>}
+#[derive(Clone,Debug)]
+pub struct Udt{pub name:String,pub namespace:String,pub members:Vec<Variable>}
 fn name<'a,'i:'a>(n:Node<'a,'i>)->&'a str{n.tag_name().name()}
 fn children<'a,'i:'a>(n:Node<'a,'i>)->impl Iterator<Item=Node<'a,'i>>{n.children().filter(|c|c.is_element())}
 fn child<'a,'i:'a>(n:Node<'a,'i>,key:&str)->Option<Node<'a,'i>>{children(n).find(|c|name(*c)==key)}
@@ -189,10 +191,16 @@ impl TiaProject{
   if xml.len()>MAX_XML{return Err("TIA XML size limit".into());}
   let d=Document::parse_with_options(xml,roxmltree::ParsingOptions{allow_dtd:false,nodes_limit:MAX_ITEMS as u32,..Default::default()}).map_err(|e|format!("{file}: {e}"))?;
   let root=d.root_element();if name(root)!="Document"{return Err(format!("{file}: expected SimaticML Document"));}
-  let mut blocks=Vec::new();let mut tags=Vec::new();let mut warnings=Vec::new();let mut versions=Vec::new();
+  let mut udts=Vec::new();let mut blocks=Vec::new();let mut tags=Vec::new();let mut warnings=Vec::new();let mut versions=Vec::new();
   for n in children(root){
    let kind=match name(n){"SW.Blocks.OB"=>Some(BlockKind::Ob),"SW.Blocks.FC"=>Some(BlockKind::Fc),"SW.Blocks.FB"=>Some(BlockKind::Fb),"SW.Blocks.GlobalDB"|"SW.Blocks.DB"=>Some(BlockKind::GlobalDb),"SW.Blocks.InstanceDB"=>Some(BlockKind::InstanceDb),_=>None};
    if let Some(k)=kind{blocks.push(parse_block(n,xml,file,k)?);}
+   else if name(n)=="SW.Types.PlcStruct"{
+    let a=child(n,"AttributeList").ok_or("UDT missing attributes")?;
+    let sections=child(a,"Interface").and_then(|i|child(i,"Sections")).ok_or("UDT missing interface")?;
+    let mut members=Vec::new();for sec in children(sections).filter(|c|name(*c)=="Section"){for v in children(sec).filter(|c|name(*c)=="Member"){members.push(member(v,"None",0)?);}}
+    udts.push(Udt{name:required(text(a,"Name"),"UDT name")?,namespace:text(a,"Namespace").unwrap_or_default(),members});
+   }
    else if name(n)=="SW.Tags.PlcTagTable"{if let Some(o)=child(n,"ObjectList"){for t in children(o).filter(|t|name(*t)=="SW.Tags.PlcTag"){tags.push(parse_tag(t)?);}}}
    else if name(n)=="Engineering"{if let Some(v)=n.attribute("version"){versions.push(v.to_owned());}}
    else if name(n)!="DocumentInfo"{warnings.push(format!("{file}: unhandled document object {}",name(n)));}
@@ -203,7 +211,10 @@ impl TiaProject{
    if !names.insert((b.namespace.to_ascii_lowercase(),b.name.to_ascii_lowercase()))||!nums.insert((match b.kind{BlockKind::InstanceDb=>BlockKind::GlobalDb,k=>k},b.number)){return Err(format!("duplicate TIA block {}",b.name));}
   }
   let mut names=HashSet::new();for t in self.tags.iter().chain(&tags){if !names.insert(t.name.to_ascii_lowercase()){return Err(format!("duplicate TIA global tag {}",t.name));}}
-  self.blocks.extend(blocks);self.tags.extend(tags);self.warnings.extend(warnings);for v in versions{if !self.versions.contains(&v){self.versions.push(v);}}Ok(())
+  let mut type_names=HashSet::new();
+  for u in self.udts.iter().chain(&udts){if !type_names.insert((u.namespace.to_ascii_lowercase(),u.name.to_ascii_lowercase())){return Err("duplicate UDT".into());}}
+  if self.udts.len()+udts.len()>MAX_ITEMS{return Err("UDT limit".into());}
+  self.udts.extend(udts);self.blocks.extend(blocks);self.tags.extend(tags);self.warnings.extend(warnings);for v in versions{if !self.versions.contains(&v){self.versions.push(v);}}Ok(())
  }
  pub fn from_files<P:AsRef<Path>>(files:&[P])->Result<Self>{
   if files.is_empty()||files.len()>MAX_FILES{return Err("invalid XML file count".into());}
@@ -230,14 +241,14 @@ impl TiaProject{
   }
   if count==0{return Err("archive has no exported XML files".into());}p.nonempty()?;Ok(p)
  }
- fn nonempty(&self)->Result<()>{if self.blocks.is_empty()&&self.tags.is_empty(){Err("no supported SimaticML project objects".into())}else{Ok(())}}
+ fn nonempty(&self)->Result<()>{if self.blocks.is_empty()&&self.tags.is_empty()&&self.udts.is_empty(){Err("no supported SimaticML project objects".into())}else{Ok(())}}
  pub fn block(&self,name:&str)->Option<&Block>{self.blocks.iter().find(|b|b.name==name&&b.namespace.is_empty()).or_else(||self.blocks.iter().find(|b|format!("{}.{}",b.namespace,b.name)==name))}
  /// Strictly load all globals/DBs. Symbolic DB fields without explicit offsets
  /// do not receive invented absolute addresses or a Siemens optimized layout.
  pub fn load_memory(&self)->Result<Memory>{
   let mut m=Memory::default();
   for t in &self.tags{let addr=t.address.as_deref().ok_or_else(||format!("tag {} has no logical address",t.name))?;let a=parse_address(addr,&t.datatype)?;m.declare(&t.name,a.area,Some(a),t.datatype.initial(t.start_value.as_deref())?).map_err(|e|format!("tag {}: {e}",t.name))?;}
-  for b in &self.blocks{if matches!(b.kind,BlockKind::GlobalDb|BlockKind::InstanceDb){declare_members(&mut m,&qualified(b),Area::Db(b.number),&b.variables)?;}}
+  for b in &self.blocks{if matches!(b.kind,BlockKind::GlobalDb|BlockKind::InstanceDb){self.declare_expanded(&mut m,&qualified(b),Area::Db(b.number),&b.variables,&b.namespace)?;}}
   Ok(m)
  }
  /// Compile one selected block. Caller chooses OB scheduling and FC/FB ports.
@@ -247,13 +258,18 @@ impl TiaProject{
   let b=self.block(name).ok_or("unknown TIA block")?;
   let mut staged=m.clone();
   let local=match b.kind{
-   BlockKind::Ob|BlockKind::Fc=>{if instance_db.is_some(){return Err("OB/FC does not accept an instance DB".into());}let p=qualified(b);declare_members(&mut staged,&p,Area::Local,&b.variables)?;p},
+   BlockKind::Ob|BlockKind::Fc=>{if instance_db.is_some(){return Err("OB/FC does not accept an instance DB".into());}let p=qualified(b);self.declare_expanded(&mut staged,&p,Area::Local,&b.variables,&b.namespace)?;p},
    BlockKind::Fb=>{let db=self.block(instance_db.ok_or("FB requires instance DB")?).ok_or("unknown instance DB")?;
-    if db.kind!=BlockKind::InstanceDb||db.instance_of.as_deref()!=Some(b.name.as_str()){return Err("FB instance DB type mismatch".into());}
+    if db.kind!=BlockKind::InstanceDb||!db.instance_of.as_deref().is_some_and(|n|n==b.name||n==qualified(b)){return Err("FB instance DB type mismatch".into());}
     qualified(db)
    },
    _=>return Err("DB has no executable body".into())
   };
+  let calls=self.compile_networks(b,&local,&staged,budget,&mut vec![],&mut HashSet::new())?;
+  let p=MixedProgram::new(calls)?;*m=staged;Ok(p)
+ }
+ fn compile_networks(&self,b:&Block,local:&str,staged:&Memory,budget:usize,stack:&mut Vec<String>,instances:&mut HashSet<String>)->Result<Vec<Call>>{
+  if stack.len()>=8||stack.iter().any(|n|n==&qualified(b)){return Err("recursive or deeply nested TIA FB".into());}stack.push(qualified(b));
   let mut calls=Vec::new();let mut stl=String::new();
   // Adjacent STL networks are compiled together to preserve accumulator state
   // and labels. Other networks keep their separate graph scan boundaries.
@@ -266,6 +282,9 @@ impl TiaProject{
      (NetworkLanguage::Stl,NetworkBody::Text(s))=>{if s.contains('#')||s.contains('"'){return Err("raw STL requires resolved symbolic operands; use tokenized export".into());}stl.push_str(s);stl.push('\n');},
      (NetworkLanguage::Lad|NetworkLanguage::Fbd,NetworkBody::Graph(g))=>{
       flush(&mut stl,&mut calls,&staged)?;
+      if g.parts.iter().any(|p|p.kind=="Call"){
+       calls.push(self.multi_call(b,n,g,local,staged,budget,stack,instances,i)?);return Ok(());
+      }
       let graph=lower_graph(g,&local,&staged)?;
       let vm=fbd::compile(&[graph],&staged,budget)?;
       calls.push(Call::network(&format!("Network_{i}"),Body::Compiled{language:Language::Fbd,vm},&staged)?);
@@ -277,7 +296,97 @@ impl TiaProject{
    })();result.map_err(|e|format!("{} network {}: {e}",b.name,i+1))?;
   }
   flush(&mut stl,&mut calls,&staged)?;
-  let p=MixedProgram::new(calls)?;*m=staged;Ok(p)
+  stack.pop();Ok(calls)
+ }
+ /// Explicit imported OB schedule; no guesses about Siemens hardware events.
+ pub fn compile_schedule(&self,configs:&[crate::scheduler::Config],budget:usize)->Result<(Memory,crate::scheduler::Scheduler)>{
+  if configs.is_empty()||configs.len()>64{return Err("invalid imported OB schedule".into());}
+  let mut m=self.load_memory()?;let mut tasks=Vec::new();
+  for c in configs{
+   let b=self.blocks.iter().find(|b|b.kind==BlockKind::Ob&&b.number==c.ob).ok_or_else(||format!("missing OB{}",c.ob))?;
+   let program=self.compile_block(&qualified(b),None,&mut m,budget)?;
+   tasks.push(crate::scheduler::Task::mixed(*c,program));
+  }
+  Ok((m,crate::scheduler::Scheduler::new(tasks)?))
+ }
+ fn type_members(&self,ty:&str,namespace:&str)->Result<Option<(String,Vec<Variable>,bool)>>{
+  let ty=ty.trim().trim_matches('"');
+  let matches=|ns:&str,n:&str|ty==if ns.is_empty(){n.to_owned()}else{format!("{ns}.{n}")}||ns==namespace&&ty==n;
+  let mut candidates=Vec::new();
+  for u in &self.udts{if matches(&u.namespace,&u.name){candidates.push((format!("UDT:{}.{}",u.namespace,u.name),u.members.clone(),false));}}
+  for b in &self.blocks{if b.kind==BlockKind::Fb&&matches(&b.namespace,&b.name){candidates.push((format!("FB:{}",qualified(b)),b.variables.iter().filter(|v|v.section!="Temp").cloned().collect(),true));}}
+  if candidates.len()>1{return Err(format!("ambiguous aggregate type {ty}"));}Ok(candidates.pop())
+ }
+ fn declare_expanded(&self,m:&mut Memory,prefix:&str,area:Area,vars:&[Variable],namespace:&str)->Result<()>{
+  self.expand(m,prefix,area,vars,namespace,&mut vec![],&mut 0)
+ }
+ fn expand(&self,m:&mut Memory,prefix:&str,area:Area,vars:&[Variable],namespace:&str,stack:&mut Vec<String>,count:&mut usize)->Result<()>{
+  if stack.len()>16{return Err("aggregate nesting limit".into());}
+  for v in vars{
+   if v.informative||v.datatype==TiaType::Void{continue;}
+   *count+=1;if *count>100000{return Err("expanded member limit".into());}
+   let n=format!("{prefix}.{}",v.name);
+   if matches!(v.section.as_str(),"InOut"|"Constant"){return Err(format!("unsupported interface section {n}"));}
+   if v.datatype==TiaType::Struct{
+    if v.address.is_some()||v.start_value.is_some(){return Err("aggregate address/initializer unsupported".into());}
+    stack.push(n.clone());self.expand(m,&n,area,&v.members,namespace,stack,count)?;stack.pop();continue;
+   }
+   if let TiaType::Unsupported(ty)=&v.datatype{
+    let (key,mut members,is_fb)=self.type_members(ty,namespace)?.ok_or_else(||format!("unsupported aggregate {n}: {ty}"))?;
+    if stack.contains(&key)||v.address.is_some()||v.start_value.is_some()||is_fb&&(v.section!="Static"||!matches!(area,Area::Db(_))){return Err(format!("invalid or recursive aggregate {n}"));}
+    // Instance exports may include explicit member start values. Match
+    // each override against its definition; never infer a raw byte layout.
+    for override_field in &v.members{
+     let f=members.iter_mut().find(|f|f.name==override_field.name).ok_or("unknown expanded member")?;
+     if f.datatype!=override_field.datatype{return Err("expanded member type mismatch".into());}
+     if override_field.start_value.is_some(){f.start_value=override_field.start_value.clone();}
+     if !override_field.members.is_empty(){f.members=override_field.members.clone();}
+     if override_field.address.is_some(){f.address=override_field.address.clone();}
+    }
+    stack.push(key);self.expand(m,&n,area,&members,namespace,stack,count)?;stack.pop();continue;
+   }
+   if !v.members.is_empty(){return Err(format!("unsupported aggregate {n}"));}
+   let a=v.address.as_deref().map(|s|parse_address(s,&v.datatype)).transpose()?;
+   m.declare(&n,area,a,v.datatype.initial(v.start_value.as_deref()).map_err(|e|format!("{n}: {e}"))?)?;
+  }Ok(())
+ }
+ fn multi_call(&self,parent:&Block,n:&Network,g:&FlgNet,local:&str,m:&Memory,budget:usize,stack:&mut Vec<String>,instances:&mut HashSet<String>,index:usize)->Result<Call>{
+  use crate::mixed::{Ports,Transfer};
+  if parent.kind!=BlockKind::Fb||g.parts.len()!=1||g.parts[0].kind!="Call"{return Err("only standalone unconditional embedded FB calls supported".into());}
+  let doc=Document::parse_with_options(&n.source_xml,roxmltree::ParsingOptions{allow_dtd:false,nodes_limit:MAX_ITEMS as u32,..Default::default()}).map_err(|e|e.to_string())?;
+  let node=doc.descendants().find(|x|x.is_element()&&name(*x)=="Call").ok_or("missing Call")?;
+  let ci=child(node,"CallInfo").ok_or("missing CallInfo")?;
+  if ci.attribute("BlockType")!=Some("FB"){return Err("embedded call must be FB".into());}
+  let callee=required(ci.attribute("Name").map(str::to_owned),"callee")?;
+  let b=self.block(&callee).or_else(||self.block(&format!("{}.{}",parent.namespace,callee))).ok_or("unknown embedded FB")?;
+  if b.kind!=BlockKind::Fb||b.variables.iter().any(|v|v.section=="Temp"||v.section=="InOut"||v.section=="Constant"){return Err("embedded FB TEMP/InOut/Constant not supported".into());}
+  let inst=child(ci,"Instance").ok_or("missing multi-instance reference")?;
+  if inst.attribute("Scope")!=Some("LocalVariable"){return Err("expected local multi-instance".into());}
+  let components:Vec<_>=children(inst).collect();
+  if components.len()!=1||name(components[0])!="Component"||children(components[0]).next().is_some(){return Err("unsupported multi-instance path".into());}
+  let field=required(components[0].attribute("Name").map(str::to_owned),"instance name")?;
+  let v=parent.variables.iter().find(|v|v.name==field&&v.section=="Static").ok_or("missing static FB instance")?;
+  let (key,_,is_fb)=self.type_members(&v.vendor_type,&parent.namespace)?.ok_or("unknown instance datatype")?;
+  if !is_fb||key!=format!("FB:{}",qualified(b)){return Err("multi-instance datatype mismatch".into());}
+  let prefix=format!("{local}.{field}");
+  if !instances.insert(prefix.clone()){return Err("duplicate embedded FB invocation".into());}
+  let uid=&g.parts[0].uid;let mut en=false;let mut seen=HashSet::new();let mut ports=Ports::default();
+  for w in &g.wires{
+   if w.endpoints.len()!=2{return Err("unsupported embedded FB wire".into());}
+   let pin=w.endpoints.iter().find_map(|e|match e{Endpoint::Name{uid:u,pin} if u==uid=>Some(pin.as_str()),_=>None}).ok_or("missing embedded call pin")?;
+   if !seen.insert(pin){return Err("duplicate embedded pin".into());}
+   if pin=="en"{if !w.endpoints.contains(&Endpoint::Rail){return Err("conditional embedded FB enable unsupported".into());}en=true;continue;}
+   if pin=="eno"{if !w.endpoints.contains(&Endpoint::Open){return Err("connected ENO unsupported".into());}continue;}
+   let param=b.variables.iter().find(|v|v.name==pin&&matches!(v.section.as_str(),"Input"|"Output")).ok_or("unsupported embedded parameter")?;
+   if let Some(decl)=children(ci).find(|x|name(*x)=="Parameter"&&x.attribute("Name")==Some(pin)){if decl.attribute("Section")!=Some(param.section.as_str())||decl.attribute("Type").map(TiaType::parse)!=Some(param.datatype.clone()){return Err("embedded parameter metadata mismatch".into());}}
+   if w.endpoints.contains(&Endpoint::Open)&&param.section=="Output"{continue;}
+   let a=w.endpoints.iter().find_map(|e|match e{Endpoint::Ident(id)=>g.accesses.iter().find(|a|&a.uid==id),_=>None}).ok_or("embedded pin must bind variable")?;
+   let outer=access_tag(a,local,m)?;let inner=m.find(&format!("{prefix}.{pin}")).ok_or("missing embedded field")?;
+   if param.section=="Input"{ports.inputs.push(Transfer{from:outer,to:inner});}else{ports.outputs.push(Transfer{from:inner,to:outer});}
+  }
+  if !en||b.variables.iter().any(|v|v.section=="Input"&&!seen.contains(v.name.as_str())){return Err("embedded FB requires rail enable and all inputs".into());}
+  let children=self.compile_networks(b,&prefix,m,budget,stack,instances)?;
+  Call::embedded(&format!("Embedded_{index}_{field}"),Body::Calls(children),ports,m)
  }
 }
 fn qualified(b:&Block)->String{if b.namespace.is_empty(){b.name.clone()}else{format!("{}.{}",b.namespace,b.name)}}

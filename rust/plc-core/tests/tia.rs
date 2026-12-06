@@ -103,3 +103,55 @@ fn type_mapping_and_invalid_start_values(){
  for (t,s,v) in [("Bool","TRUE",Value::Bool(true)),("Int","-32768",Value::Int(-32768)),("Real","REAL#2.5",Value::Real(2.5)),("DInt","DINT#123",Value::DInt(123)),("Word","16#8000",Value::Int(-32768)),("DWord","16#80000000",Value::DInt(i32::MIN)),("USInt","255",Value::Byte(255)),("LInt","-9223372036854775808",Value::LInt(i64::MIN)),("ULInt","18446744073709551615",Value::ULInt(u64::MAX))]{assert_eq!(TiaType::parse(t).initial(Some(s)).unwrap(),v);}
  for (t,s) in [("Int","32768"),("Word","65536"),("Real","NaN"),("Bool","maybe"),("Time","T#100d"),("String[2]","'ABC'")]{assert!(TiaType::parse(t).initial(Some(s)).is_err());}
 }
+
+#[test]
+fn imported_udt_nested_schema_executes_and_rejects_cycles(){
+ let x=r#"<Document>
+ <SW.Types.PlcStruct ID="1"><AttributeList><Name>Sensor</Name><Interface><Sections><Section Name="None"><Member Name="Ready" Datatype="Bool"><StartValue>TRUE</StartValue></Member></Section></Sections></Interface></AttributeList></SW.Types.PlcStruct>
+ <SW.Types.PlcStruct ID="2"><AttributeList><Name>Assembly</Name><Interface><Sections><Section Name="None"><Member Name="Sensor" Datatype="&quot;Sensor&quot;"/></Section></Sections></Interface></AttributeList></SW.Types.PlcStruct>
+ <SW.Blocks.GlobalDB ID="3"><AttributeList><Name>Data</Name><Number>1</Number><Interface><Sections><Section Name="Static"><Member Name="Unit" Datatype="&quot;Assembly&quot;"/><Member Name="Result" Datatype="Bool"/></Section></Sections></Interface></AttributeList></SW.Blocks.GlobalDB>
+ <SW.Blocks.OB ID="4"><AttributeList><Name>Main</Name><Number>1</Number><ProgrammingLanguage>STL</ProgrammingLanguage></AttributeList><ObjectList><SW.Blocks.CompileUnit ID="5"><AttributeList><NetworkSource><StatementList>
+ <StlStatement><StlToken Text="A"/><Access Scope="GlobalVariable"><Symbol><Component Name="Data"/><Component Name="Unit"/><Component Name="Sensor"/><Component Name="Ready"/></Symbol></Access></StlStatement>
+ <StlStatement><StlToken Text="Assign"/><Access Scope="GlobalVariable"><Symbol><Component Name="Data"/><Component Name="Result"/></Symbol></Access></StlStatement>
+ </StatementList></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.OB></Document>"#;
+ let p=TiaProject::from_xml(x).unwrap();assert_eq!(p.udts.len(),2);let mut m=p.load_memory().unwrap();assert_eq!(get(&m,"Data.Unit.Sensor.Ready"),Value::Bool(true));let mut v=p.compile_block("Main",None,&mut m,1000).unwrap();v.execute(&mut m,Duration::from_millis(10)).unwrap();assert_eq!(get(&m,"Data.Result"),Value::Bool(true));
+ let cyclic=x.replace("Datatype=\"&quot;Sensor&quot;\"","Datatype=\"&quot;Assembly&quot;\"");assert!(TiaProject::from_xml(&cyclic).unwrap().load_memory().is_err());
+}
+#[test]
+fn imported_ob_schedule_startup_main_and_cyclic(){
+ let x=r#"<Document><SW.Tags.PlcTagTable><ObjectList>
+ <SW.Tags.PlcTag><AttributeList><Name>Boot</Name><DataTypeName>Bool</DataTypeName><LogicalAddress>%M0.0</LogicalAddress></AttributeList></SW.Tags.PlcTag>
+ <SW.Tags.PlcTag><AttributeList><Name>Motor</Name><DataTypeName>Bool</DataTypeName><LogicalAddress>%Q0.0</LogicalAddress></AttributeList></SW.Tags.PlcTag>
+ <SW.Tags.PlcTag><AttributeList><Name>SlowFlag</Name><DataTypeName>Bool</DataTypeName><LogicalAddress>%M0.1</LogicalAddress></AttributeList></SW.Tags.PlcTag>
+ </ObjectList></SW.Tags.PlcTagTable>
+ <SW.Blocks.OB><AttributeList><Name>Startup</Name><Number>100</Number><ProgrammingLanguage>SCL</ProgrammingLanguage></AttributeList><ObjectList><SW.Blocks.CompileUnit><AttributeList><NetworkSource><StructuredText>Boot := TRUE;</StructuredText></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.OB>
+ <SW.Blocks.OB><AttributeList><Name>Main</Name><Number>1</Number><ProgrammingLanguage>SCL</ProgrammingLanguage></AttributeList><ObjectList><SW.Blocks.CompileUnit><AttributeList><NetworkSource><StructuredText>Motor := Boot;</StructuredText></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.OB>
+ <SW.Blocks.OB><AttributeList><Name>Slow</Name><Number>35</Number><ProgrammingLanguage>SCL</ProgrammingLanguage></AttributeList><ObjectList><SW.Blocks.CompileUnit><AttributeList><NetworkSource><StructuredText>SlowFlag := TRUE;</StructuredText></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.OB></Document>"#;
+ let p=TiaProject::from_xml(x).unwrap();let dt=Duration::from_millis(10);let c=|ob,kind,period,priority|Config{ob,kind,period:Duration::from_millis(period),priority,watchdog:Duration::from_secs(1)};
+ let configs=[c(100,Kind::Startup,10,20),c(1,Kind::Main,10,1),c(35,Kind::Cyclic,20,10)];
+ let (mut m,mut s)=p.compile_schedule(&configs,1000).unwrap();s.startup(&mut m).unwrap();assert_eq!(get(&m,"Boot"),Value::Bool(true));
+ s.execute(&mut m,dt).unwrap();assert_eq!(get(&m,"Motor"),Value::Bool(true));assert_eq!(get(&m,"SlowFlag"),Value::Bool(false));
+ for _ in 0..3{s.execute(&mut m,dt).unwrap();}assert_eq!(get(&m,"SlowFlag"),Value::Bool(true));assert_eq!(s.tasks().iter().find(|t|t.config().ob==100).unwrap().diagnostics().cycles,1);
+ assert!(p.compile_schedule(&[c(2,Kind::Main,10,1)],100).is_err());
+}
+#[test]
+fn embedded_fb_multi_instance_executes_separate_static_fields(){
+ let inner=r#"<SW.Blocks.FB><AttributeList><Name>Latch</Name><Number>2</Number><ProgrammingLanguage>STL</ProgrammingLanguage><Interface><Sections><Section Name="Input"><Member Name="In" Datatype="Bool"/></Section><Section Name="Output"><Member Name="Out" Datatype="Bool"/></Section><Section Name="Static"><Member Name="Saved" Datatype="Bool"/></Section></Sections></Interface></AttributeList><ObjectList><SW.Blocks.CompileUnit><AttributeList><NetworkSource><StatementList>
+ <StlStatement><StlToken Text="A"/><Access Scope="LocalVariable"><Symbol><Component Name="In"/></Symbol></Access></StlStatement>
+ <StlStatement><StlToken Text="O"/><Access Scope="LocalVariable"><Symbol><Component Name="Saved"/></Symbol></Access></StlStatement>
+ <StlStatement><StlToken Text="Assign"/><Access Scope="LocalVariable"><Symbol><Component Name="Saved"/></Symbol></Access></StlStatement>
+ <StlStatement><StlToken Text="A"/><Access Scope="LocalVariable"><Symbol><Component Name="Saved"/></Symbol></Access></StlStatement>
+ <StlStatement><StlToken Text="Assign"/><Access Scope="LocalVariable"><Symbol><Component Name="Out"/></Symbol></Access></StlStatement>
+ </StatementList></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.FB>"#;
+ let call=|inst:&str,input:&str,output:&str|format!(r#"<SW.Blocks.CompileUnit><AttributeList><NetworkSource><FlgNet><Parts>
+ <Access Scope="LocalVariable" UId="1"><Symbol><Component Name="{input}"/></Symbol></Access>
+ <Access Scope="LocalVariable" UId="2"><Symbol><Component Name="{output}"/></Symbol></Access>
+ <Call UId="3"><CallInfo Name="Latch" BlockType="FB"><Instance Scope="LocalVariable"><Component Name="{inst}"/></Instance><Parameter Name="In" Section="Input" Type="Bool"/><Parameter Name="Out" Section="Output" Type="Bool"/></CallInfo></Call>
+ </Parts><Wires><Wire><Powerrail/><NameCon UId="3" Name="en"/></Wire><Wire><IdentCon UId="1"/><NameCon UId="3" Name="In"/></Wire><Wire><NameCon UId="3" Name="Out"/><IdentCon UId="2"/></Wire><Wire><NameCon UId="3" Name="eno"/><OpenCon UId="4"/></Wire></Wires></FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit>"#);
+ let interface=r#"<Interface><Sections><Section Name="Input"><Member Name="A" Datatype="Bool"/><Member Name="B" Datatype="Bool"/></Section><Section Name="Output"><Member Name="QA" Datatype="Bool"/><Member Name="QB" Datatype="Bool"/></Section><Section Name="Static"><Member Name="One" Datatype="&quot;Latch&quot;"/><Member Name="Two" Datatype="&quot;Latch&quot;"/></Section></Sections></Interface>"#;
+ let x=format!("<Document>{inner}<SW.Blocks.FB><AttributeList><Name>Outer</Name><Number>3</Number><ProgrammingLanguage>LAD</ProgrammingLanguage>{interface}</AttributeList><ObjectList>{}{}</ObjectList></SW.Blocks.FB><SW.Blocks.InstanceDB><AttributeList><Name>OuterDB</Name><Number>4</Number><InstanceOfName>Outer</InstanceOfName>{interface}</AttributeList></SW.Blocks.InstanceDB></Document>",call("One","A","QA"),call("Two","B","QB"));
+ let p=TiaProject::from_xml(&x).unwrap();let mut m=p.load_memory().unwrap();let mut v=p.compile_block("Outer",Some("OuterDB"),&mut m,1000).unwrap();let dt=Duration::from_millis(10);
+ put(&mut m,"OuterDB.A",Value::Bool(true));v.execute(&mut m,dt).unwrap();assert_eq!(get(&m,"OuterDB.QA"),Value::Bool(true));assert_eq!(get(&m,"OuterDB.QB"),Value::Bool(false));
+ put(&mut m,"OuterDB.A",Value::Bool(false));v.execute(&mut m,dt).unwrap();assert_eq!(get(&m,"OuterDB.One.Saved"),Value::Bool(true));assert_eq!(get(&m,"OuterDB.Two.Saved"),Value::Bool(false));
+ let bad=x.replace("Name=\"Two\"/></Instance>","Name=\"One\"/></Instance>");let p=TiaProject::from_xml(&bad).unwrap();let mut m=p.load_memory().unwrap();assert!(p.compile_block("Outer",Some("OuterDB"),&mut m,1000).is_err());
+}

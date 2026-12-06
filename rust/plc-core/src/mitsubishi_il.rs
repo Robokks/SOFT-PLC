@@ -7,7 +7,9 @@ pub enum DeviceKind{X,Y,M,S,T,C,D,SM,SD}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Device{pub kind:DeviceKind,pub number:u16}
 impl Device{
- pub fn parse(text:&str)->Result<Self>{
+ pub fn parse(text:&str)->Result<Self>{Self::parse_range(text,false)}
+ pub fn parse_extended(text:&str)->Result<Self>{Self::parse_range(text,true)}
+ fn parse_range(text:&str,extended:bool)->Result<Self>{
   let s=text.to_ascii_uppercase();let (kind,rest,max,radix)=if let Some(v)=s.strip_prefix("SM"){(DeviceKind::SM,v,9999,10)}
   else if let Some(v)=s.strip_prefix("SD"){(DeviceKind::SD,v,9999,10)}
   else{let rest=s.get(1..).ok_or("invalid device")?;match s.as_bytes().first(){
@@ -17,6 +19,7 @@ impl Device{
    Some(b'D')=>(DeviceKind::D,rest,7999,10),_=>return Err("unknown device area".into())}};
   if rest.is_empty()||!rest.bytes().all(|b|b.is_ascii_digit()){return Err("invalid device number".into());}
   let number=u16::from_str_radix(rest,radix).map_err(|_|"invalid device radix or range")?;
+  let max=if extended&&matches!(kind,DeviceKind::X|DeviceKind::Y|DeviceKind::M|DeviceKind::D){u16::MAX}else{max};
   if number>max{return Err("device number outside configured range".into());}Ok(Self{kind,number})
  }
  pub fn name(self)->String{let prefix=match self.kind{DeviceKind::X=>"X",DeviceKind::Y=>"Y",DeviceKind::M=>"M",DeviceKind::S=>"S",DeviceKind::T=>"T",DeviceKind::C=>"C",DeviceKind::D=>"D",DeviceKind::SM=>"SM",DeviceKind::SD=>"SD"};
@@ -75,7 +78,7 @@ impl Builder<'_>{
  fn reg(&mut self,v:Value)->Result<usize>{if self.regs.len()>=100_000{return Err("IL register limit".into());}let i=self.regs.len();self.regs.push(v);Ok(i)}
  fn state(&mut self,k:StatefulKind)->Result<usize>{if self.states.len()>=100_000{return Err("IL state limit".into());}let i=self.states.len();self.states.push(k);Ok(i)}
  fn tag(&self,s:&str,write:bool)->Result<(Device,TagId)>{
-  let d=Device::parse(s)?;let id=self.m.find(&d.name()).or_else(||self.m.find(s)).ok_or("undeclared IL device")?;
+  let d=Device::parse(s).or_else(|_|Device::parse_extended(s))?;let id=self.m.find(&d.name()).or_else(||self.m.find(s)).ok_or("undeclared IL device")?;
   let v=self.m.read(id)?;
   if d.word(){if !matches!(v,Value::Int(_)|Value::DInt(_)){return Err("word device requires INT or DINT".into());}}
   else if !matches!(v,Value::Bool(_)){return Err("bit device requires BOOL".into());}

@@ -89,3 +89,29 @@ END</IL></body></pou></pous></types></project>"#;
  let x=XML.replace("<pou name=\"Ladder\" pouType=\"program\">","<pou name=\"Ladder\" pouType=\"program\"><interface><localVars><variable name=\"TimerDone\" address=\"T0\"><type><BOOL/></type></variable></localVars></interface>").replace("<variable>Y11</variable>","<variable>TimerDone</variable>");
  let p=GxProject::from_xml(&x,cfg()).unwrap();let m=p.load_memory().unwrap();assert!(p.compile_program("Ladder",&m,100).is_err());
 }
+
+#[test]fn q_and_iqr_extended_device_execution_and_limits(){
+ use softplc_core::gx::{Series,DeviceRanges};
+ for (series,hex,canonical,mname,dname) in [(Series::Q,"1FFF","17777","M8191","D8191"),(Series::IqR,"2FFF","27777","M12287","D18431")]{
+  let x=format!("<project><types><pous><pou name=\"Main\" pouType=\"program\"><body><ST>{mname} := X{hex}; {dname} := INT#42;</ST></body><body><IL>LD {mname}\nOUT Y{hex}\nEND</IL></body></pou></pous></types></project>");
+  let cfg=cfg().with_series(series);let p=GxProject::from_xml(&x,cfg.clone()).unwrap();let mut m=p.load_memory().unwrap();set(&mut m,&format!("X{canonical}"),Value::Bool(true));let mut v=p.compile_program("Main",&m,1000).unwrap();v.execute(&mut m,Duration::from_millis(10)).unwrap();
+  assert_eq!(get(&m,&format!("Y{canonical}")),Value::Bool(true));assert_eq!(get(&m,dname),Value::Int(42));
+  let bad=x.replace(&format!("X{hex}"),"X3000");let p=GxProject::from_xml(&bad,cfg.clone()).unwrap();let m=p.load_memory().unwrap();assert!(p.compile_program("Main",&m,1000).is_err());
+  let p=GxProject::from_xml(&x,cfg.with_ranges(DeviceRanges{x_max:255,y_max:255,m_max:100,d_max:100})).unwrap();let m=p.load_memory().unwrap();assert!(p.compile_program("Main",&m,1000).is_err());
+ }
+}
+#[test]fn gx3_export_zip_and_cpu_inferred_csv_execute(){
+ use softplc_core::gx::Series;use std::io::{Cursor,Write};
+ let mut z=zip::ZipWriter::new(Cursor::new(Vec::new()));let opt=zip::write::SimpleFileOptions::default();
+ let x=r#"<project xmlns="http://www.plcopen.org/xml/tc6_0201"><fileHeader companyName="Mitsubishi Electric" productName="GX Works3"/><types><pous><pou name="Main" pouType="program"><body><ST>M12287 := X2FFF;</ST></body></pou></pous></types></project>"#;
+ let y=r#"<project xmlns="http://www.plcopen.org/xml/tc6_0201"><types><pous><pou name="Output" pouType="program"><body><IL>LD M12287
+ OUT Y2FFF
+ END</IL></body></pou></pous></types></project>"#;
+ z.start_file("Main.xml",opt).unwrap();z.write_all(x.as_bytes()).unwrap();z.start_file("Output.xml",opt).unwrap();z.write_all(y.as_bytes()).unwrap();
+ let p=GxProject::from_export_zip(z.finish().unwrap(),cfg().with_series(Series::IqR)).unwrap();assert_eq!(p.programs.len(),2);let mut m=p.load_memory().unwrap();set(&mut m,"X27777",Value::Bool(true));for n in ["Main","Output"]{p.compile_program(n,&m,1000).unwrap().execute(&mut m,Duration::from_millis(10)).unwrap();}assert_eq!(get(&m,"Y27777"),Value::Bool(true));
+ for (cpu,series,xy,canonical) in [("Q03UDVCPU",Series::Q,"1FFF","17777"),("R04CPU",Series::IqR,"2FFF","27777")]{
+  let csv=format!("Demo\nPLC Information:\t{cpu}\nStep No.\tLine Statement\tInstruction\tI/O (Device)\tP/I Statement\tNote\n0\t\tLD\tX{xy}\t\t\n1\t\tOUT\tY{xy}\t\t\n2\t\tEND\t\t\t\n");
+  let p=GxProject::from_csv("MAIN",csv.as_bytes(),Config::new(XyRadix::Octal)).unwrap();assert_eq!(p.config.series,series);let mut m=p.load_memory().unwrap();set(&mut m,&format!("X{canonical}"),Value::Bool(true));p.compile_program("MAIN",&m,1000).unwrap().execute(&mut m,Duration::from_millis(10)).unwrap();assert_eq!(get(&m,&format!("Y{canonical}")),Value::Bool(true));
+ }
+ assert!(GxProject::from_export_zip(Cursor::new(b"GX3 proprietary binary"),cfg()).is_err());
+}

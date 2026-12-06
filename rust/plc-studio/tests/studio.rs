@@ -31,7 +31,7 @@ fn wait(w:&Worker,f:impl Fn(&softplc_studio::worker::Snapshot)->bool){let start=
 }
 #[test]fn import_inspect_and_build_gx_csv(){
  let path=temp();let csv="Demo\nPLC Information:\tFX3U\nStep No.\tLine Statement\tInstruction\tI/O (Device)\tP/I Statement\tNote\n0\t\tLD\tX0\t\t\n1\t\tOUT\tY0\t\t\n2\t\tEND\t\t\t\n";
- std::fs::write(&path,csv).unwrap();let import=Import{kind:ImportKind::GxCsv,path:path.to_string_lossy().into(),selected:"MAIN".into(),instance_db:String::new(),hex_xy:false,timer_base_ms:100};assert_eq!(import.inspect().unwrap().executable,vec!["MAIN"]);
+ std::fs::write(&path,csv).unwrap();let import=Import{kind:ImportKind::GxCsv,path:path.to_string_lossy().into(),selected:"MAIN".into(),instance_db:String::new(),hex_xy:false,timer_base_ms:100,tia_schedule:vec![],gx_series:Default::default(),gx_ranges:None};assert_eq!(import.inspect().unwrap().executable,vec!["MAIN"]);
  let p=Project{import:Some(import),..Default::default()};let mut c=p.compile().unwrap();std::fs::remove_file(path).unwrap();c.set_virtual_input("X0",Value::Bool(true)).unwrap();c.start().unwrap();c.run_once().unwrap();assert_eq!(val(&c,"Y0"),Value::Bool(true));
 }
 

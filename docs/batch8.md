@@ -158,3 +158,41 @@ callers, six callee languages, both kinds (24 combinations), isolated DBs,
 FC/FB Temp behavior, nested calls, ordering, invalid bindings and project
 roundtrip. Linux GUI smoke includes the FC/FB editor. This is an initial
 native linker increment, not complete IEC or vendor compatibility.
+
+## Item 4A — broader vendor export execution
+
+TIA: import SW.Types.PlcStruct UDTs, recursively expand named scalar members
+of UDTs/embedded FBs in DBs; reject unknown/recursive aggregates, mismatching
+override types, aggregate initializers and invented absolute layout. Explicit
+imported OB schedule (startup/main/cyclic, period, priority, watchdog) compiles
+multiple exported OBs into one real scheduler. Empty schedule preserves the
+single-selected-block mode. Standalone FlgNet Call/CallInfo FB with local
+Static instance, rail EN, variable pin bindings and open ENO can compile into
+nested mixed calls with independent symbolic subfields in the parent's DB.
+All inputs connected, outputs optional; reject conditional enables, arbitrary
+mixed graph calls, duplicate instance calls, recursive FBs, TEMP/InOut and
+unsupported aggregates on the embedded interface. Selected outer FB execution
+requires matching exported instance DB. This is not complete vendor CALL
+linking or Siemens hardware interrupt emulation. No array/UDT absolute-layout
+or tokenized SCL expansion.
+
+GX: native GX Works2/3 PLCopen XML exports, listed instruction CSV with CPU
+metadata, and ZIP bundles of supported XML exports. Q/iQ-R profiles use
+hexadecimal X/Y; retain internal octal canonical names for IL, expand X/Y
+and M/D ranges, separate nonoverlapping process image, custom configured
+limits. Defaults are example allocation profiles, not universal CPU limits:
+Q X/Y 0..1FFF, M/D 0..8191; iQ-R X/Y 0..2FFF, M 0..12287, D 0..18431.
+Confirm device allocation from actual CPU parameters; u16 upper bound on
+M/D, no expanded T/C, B/W, L or other unsupported device families. Existing
+FX/legacy profile behavior unchanged. No proprietary .gx3/.gxw decoder,
+no inference of vendor hardware addresses from synthetic image. GX3 XML
+export route is documented by GX Works3 and PLCopen tooling; export fixtures
+in this repository are synthetic, not genuine project validation.
+
+Studio import tab exposes schedule and device profile/range controls, GxZip,
+and UDT inspection. Tests execute UDT field accesses, imported multi-OB
+schedule, isolated embedded FBs, Q/iQ-R XML and CSV, GX3 XML bundle and
+range rejection. Physical PLC/vendor-export commissioning remains required.
+References: Siemens Openness UDT namespace documentation:
+https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/functions-for-accessing-the-data-of-a-plc-device/functions-for-software-units/accessing-namespaces-for-udt
+Mitsubishi migration guide L08510ENG and GX Works3 operating manual SH081215ENG.

@@ -8,8 +8,28 @@ const ITEMS:usize=100_000;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum XyRadix{Octal,Hexadecimal}
 #[derive(Clone,Debug)]
-pub struct Config{pub xy_radix:XyRadix,pub timers: mitsubishi_il::Config}
-impl Config{pub fn new(xy_radix:XyRadix)->Self{Self{xy_radix,timers:Default::default()}}}
+pub struct Config{pub xy_radix:XyRadix,pub timers: mitsubishi_il::Config,pub series:Series,pub ranges:Option<DeviceRanges>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub enum Series{Legacy,Q,IqR}
+impl Default for Series{fn default()->Self{Self::Legacy}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRanges{pub x_max:u16,pub y_max:u16,pub m_max:u16,pub d_max:u16}
+impl Config{
+ pub fn new(xy_radix:XyRadix)->Self{Self{xy_radix,timers:Default::default(),series:Series::Legacy,ranges:None}}
+ pub fn with_series(mut self,series:Series)->Self{self.series=series;if series!=Series::Legacy{self.xy_radix=XyRadix::Hexadecimal;}self}
+ pub fn with_ranges(mut self,ranges:DeviceRanges)->Self{self.ranges=Some(ranges);self}
+ pub fn limits(&self)->DeviceRanges{self.ranges.unwrap_or(match self.series{
+  Series::Legacy=>DeviceRanges{x_max:255,y_max:255,m_max:7679,d_max:7999},
+  Series::Q=>DeviceRanges{x_max:0x1fff,y_max:0x1fff,m_max:8191,d_max:8191},
+  Series::IqR=>DeviceRanges{x_max:0x2fff,y_max:0x2fff,m_max:12287,d_max:18431},
+ })}
+ fn validate(&self)->Result<()>{
+  let r=self.limits();let io=match self.series{Series::Legacy=>255,Series::Q=>0x1fff,Series::IqR=>0x2fff};
+  if r.x_max>io||r.y_max>io||self.series==Series::Legacy&&self.ranges.is_some()||self.series!=Series::Legacy&&self.xy_radix!=XyRadix::Hexadecimal{return Err("invalid GX device profile".into());}Ok(())
+ }
+ fn infer_cpu(&mut self,cpu:&str){if self.series!=Series::Legacy{return;}let s=cpu.trim().to_ascii_uppercase();if s.starts_with("IQ-R")||s.starts_with("MELSEC IQ-R")||s.starts_with('R')&&s.as_bytes().get(1).is_some_and(u8::is_ascii_digit){*self=self.clone().with_series(Series::IqR);}else if s.starts_with('Q')&&s.as_bytes().get(1).is_some_and(u8::is_ascii_digit){*self=self.clone().with_series(Series::Q);}}
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PouKind{Program,Function,FunctionBlock}
 #[derive(Clone,Debug)]
@@ -35,10 +55,11 @@ fn device(s:&str,config:&Config)->Result<Device>{
  let s=key(s.trim().trim_start_matches('%'));
  if config.xy_radix==XyRadix::Hexadecimal&&(s.starts_with('X')||s.starts_with('Y')){
   let n=u16::from_str_radix(&s[1..],16).map_err(|_|"invalid hexadecimal X/Y")?;
-  if n>255{return Err("X/Y outside existing runtime capacity (256 bits)".into());}
-  return Device::parse(&format!("{}{:o}",&s[..1],n));
+  let r=config.limits();if n>if s.starts_with('X'){r.x_max}else{r.y_max}{return Err("X/Y outside configured device range".into());}
+  return Device::parse_extended(&format!("{}{:o}",&s[..1],n));
  }
- Device::parse(&s)
+ let d=if config.series==Series::Legacy{Device::parse(&s)?}else{Device::parse_extended(&s)?};let r=config.limits();
+ let max=match d.kind{DeviceKind::M=>r.m_max,DeviceKind::D=>r.d_max,_=>u16::MAX};if d.number>max{return Err("device outside configured range".into());}Ok(d)
 }
 fn devtype(d:Device)->TiaType{if matches!(d.kind,DeviceKind::D|DeviceKind::SD){TiaType::Int}else{TiaType::Bool}}
 fn local<'a,'i:'a>(n:Node<'a,'i>)->&'a str{n.tag_name().name()}
@@ -122,6 +143,23 @@ impl GxProject{
   if p.programs.is_empty(){return Err("no POUs in XML".into());}p.refresh()?;Ok(p)
  }
  pub fn from_xml_bytes(bytes:&[u8],config:Config)->Result<Self>{Self::from_xml(&decode(bytes)?,config)}
+ /// Bundle of GX Works2/3 PLCopen XML exports, not a proprietary GXW/GX3
+ /// project database. All XML files must be valid supported project exports.
+ pub fn from_export_zip<R:std::io::Read+std::io::Seek>(reader:R,config:Config)->Result<Self>{
+  use std::io::Read;
+  let mut z=zip::ZipArchive::new(reader).map_err(|e|e.to_string())?;
+  if z.len()>4096{return Err("GX export archive entry limit".into());}
+  let mut result:Option<Self>=None;let mut total=0usize;
+  for i in 0..z.len(){let e=z.by_index(i).map_err(|e|e.to_string())?;
+   if e.is_dir()||!e.name().to_ascii_lowercase().ends_with(".xml"){continue;}
+   if e.size()>LIMIT as u64{return Err("GX export archive XML limit".into());}
+   let mut b=Vec::new();e.take(LIMIT as u64+1).read_to_end(&mut b).map_err(|e|e.to_string())?;
+   total=total.checked_add(b.len()).ok_or("archive size overflow")?;if b.len()>LIMIT||total>128*1024*1024{return Err("GX export archive size limit".into());}
+   let p=Self::from_xml_bytes(&b,config.clone())?;
+   if let Some(r)=&mut result{r.add_programs(p)?;}else{result=Some(p);}
+  }
+  result.ok_or("no GX PLCopen XML exports in archive".into())
+ }
  /// GX Works2/3 listed ladder instruction export, English column names.
  /// The POU name is supplied from the exported program filename, not project title.
  pub fn from_csv(name:&str,bytes:&[u8],config:Config)->Result<Self>{
@@ -132,6 +170,7 @@ impl GxProject{
   p.name=title.get(0).map(str::to_owned);
   let cpu=rows.next().ok_or("missing CPU row")?.map_err(|e|e.to_string())?;
   p.cpu=cpu.get(1).filter(|s|!s.trim().is_empty()).or_else(||cpu.get(0)).map(str::to_owned);
+  if let Some(cpu)=&p.cpu{p.config.infer_cpu(cpu);}
   let header=rows.next().ok_or("missing instruction header")?.map_err(|e|e.to_string())?;
   let find=|n:&str|header.iter().position(|s|s.replace(' ',"").eq_ignore_ascii_case(n)).ok_or_else(||format!("missing GX CSV column {n}"));
   let step=find("StepNo.")?;let statement=find("LineStatement")?;let instruction=find("Instruction")?;let operand=find("I/O(Device)")?;let pi=find("P/IStatement").or_else(|_|find("PIStatement"))?;let note=find("Note")?;
@@ -167,12 +206,13 @@ impl GxProject{
   }staged.refresh()?;*self=staged;Ok(())
  }
  pub fn add_programs(&mut self,other:GxProject)->Result<()>{
-  if self.config.xy_radix!=other.config.xy_radix||self.config.timers.timer_base_ms!=other.config.timers.timer_base_ms||self.config.timers.timer_overrides!=other.config.timers.timer_overrides{return Err("inconsistent GX addressing or timer configuration".into());}
+  if self.config.series!=other.config.series||self.config.ranges!=other.config.ranges||self.config.xy_radix!=other.config.xy_radix||self.config.timers.timer_base_ms!=other.config.timers.timer_base_ms||self.config.timers.timer_overrides!=other.config.timers.timer_overrides{return Err("inconsistent GX addressing or timer configuration".into());}
   if let (Some(a),Some(b))=(&self.cpu,&other.cpu){if a!=b{return Err("inconsistent GX CPU metadata".into());}}
   let mut staged=self.clone();if staged.cpu.is_none(){staged.cpu=other.cpu;}if staged.name.is_none(){staged.name=other.name;}
   staged.programs.extend(other.programs);staged.globals.extend(other.globals);staged.warnings.extend(other.warnings);staged.refresh()?;*self=staged;Ok(())
  }
  fn refresh(&mut self)->Result<()>{
+  self.config.validate()?;
   if self.programs.len()>4096||self.globals.len()>ITEMS{return Err("GX project limit".into());}
   let mut names=HashSet::new();for p in &self.programs{if !ident(&p.name)||!names.insert(key(&p.name)){return Err("invalid/duplicate POU name".into());}}
   let mut globals=HashSet::new();for v in &self.globals{if !ident(&v.name)||!globals.insert(key(&v.name)){return Err("invalid/duplicate global label".into());}}
@@ -198,7 +238,7 @@ impl GxProject{
  /// All discovered device tags use the same offsets as the MELSEC IL engine.
  /// Address-backed labels resolve to those canonical tags; no duplicated image.
  pub fn load_memory(&self)->Result<Memory>{
-  let mut m=Memory::default();for d in &self.devices{mitsubishi_il::declare_device(&mut m,&d.canonical)?;}
+  let mut m=Memory::default();for d in &self.devices{if self.config.series==Series::Legacy{mitsubishi_il::declare_device(&mut m,&d.canonical)?;}else{declare_series_device(&mut m,d)?;}}
   let mut initialized=HashSet::new();
   for v in &self.globals{load_var(v,&v.name,Area::Marker,&self.config,&mut m,&mut initialized)?;}
   for p in &self.programs{for v in &p.variables{
@@ -301,4 +341,23 @@ fn load_var(v:&Variable,name:&str,area:Area,config:&Config,m:&mut Memory,initial
    if initial!=initial.zero(){return Err("nonzero mapped-device initial value unsupported".into());}}
  }else{m.declare(name,area,None,initial)?;}
  Ok(())
+}
+
+// Separate, nonoverlapping synthetic process image for extended profiles.
+// Canonical X/Y names remain octal internally for compatibility with IL.
+fn declare_series_device(m:&mut Memory,d:&GxDevice)->Result<TagId>{
+ use crate::memory::Address;
+ let n=u32::from(d.number);
+ let (area,offset,bit)=match d.kind{
+ DeviceKind::X=>(Area::Input,n/8,Some((n%8)as u8)),
+ DeviceKind::Y=>(Area::Output,n/8,Some((n%8)as u8)),
+ DeviceKind::M=>(Area::Marker,n/8,Some((n%8)as u8)),
+ DeviceKind::S=>(Area::Marker,16384+n/8,Some((n%8)as u8)),
+ DeviceKind::T=>(Area::Marker,18432+n/8,Some((n%8)as u8)),
+ DeviceKind::C=>(Area::Marker,20480+n/8,Some((n%8)as u8)),
+ DeviceKind::D=>(Area::Marker,32768+n*2,None),
+ DeviceKind::SM=>(Area::Input,16384+n/8,Some((n%8)as u8)),
+ DeviceKind::SD=>(Area::Input,32768+n*2,None),
+ };
+ m.declare(&d.canonical,area,Some(Address{area,offset,bit}),d.datatype.initial(None)?)
 }

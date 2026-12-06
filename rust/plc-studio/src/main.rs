@@ -2,7 +2,7 @@
 mod graph_ui;
 mod block_ui;
 use eframe::egui::{self,Color32,RichText};
-use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported,BlockKind,BlockField,FieldSection},worker::{Worker,Command,Snapshot}};
+use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported,ImportedOb,BlockKind,BlockField,FieldSection},worker::{Worker,Command,Snapshot}};
 use softplc_core::runtime::State;
 use std::{path::Path,time::Duration};
 struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32,io_enabled:bool,io_path:String,allow_external:bool,graph:graph_ui::Editor,block_index:usize,block_graph:graph_ui::Editor,block_visual:bool}
@@ -177,17 +177,38 @@ impl Studio{
  fn import(&mut self,ui:&mut egui::Ui){
   ui.heading("Vendor project import");ui.label("Exported XML / ZIP / instruction CSV only. Imported logic is read-only; compile a selected supported block.");
   let mut active=self.project.import.is_some();
-  if ui.checkbox(&mut active,"Use imported project").changed(){self.project.import=if active{Some(Import{kind:ImportKind::TiaXml,path:String::new(),selected:String::new(),instance_db:String::new(),hex_xy:false,timer_base_ms:100})}else{None};self.changed();}
+  if ui.checkbox(&mut active,"Use imported project").changed(){self.project.import=if active{Some(Import{kind:ImportKind::TiaXml,path:String::new(),selected:String::new(),instance_db:String::new(),hex_xy:false,timer_base_ms:100,tia_schedule:vec![],gx_series:Default::default(),gx_ranges:None})}else{None};self.changed();}
   let Some(i)=&mut self.project.import else{return;};
   let mut change=false;
-  egui::ComboBox::from_id_salt("import_kind").selected_text(format!("{:?}",i.kind)).show_ui(ui,|ui|{for k in [ImportKind::TiaXml,ImportKind::TiaZip,ImportKind::GxXml,ImportKind::GxCsv]{change|=ui.selectable_value(&mut i.kind,k,format!("{k:?}")).changed();}});
+  egui::ComboBox::from_id_salt("import_kind").selected_text(format!("{:?}",i.kind)).show_ui(ui,|ui|{for k in [ImportKind::TiaXml,ImportKind::TiaZip,ImportKind::GxXml,ImportKind::GxCsv,ImportKind::GxZip]{change|=ui.selectable_value(&mut i.kind,k,format!("{k:?}")).changed();}});
   ui.horizontal(|ui|{ui.label("Export path");change|=ui.add(egui::TextEdit::singleline(&mut i.path).desired_width(400.0)).changed();});
   change|=ui.checkbox(&mut i.hex_xy,"GX hexadecimal X/Y").changed();ui.horizontal(|ui|{ui.label("GX timer base ms");change|=ui.add(egui::DragValue::new(&mut i.timer_base_ms).range(1..=60000)).changed();});
+  if matches!(i.kind,ImportKind::GxXml|ImportKind::GxCsv|ImportKind::GxZip){
+   use softplc_core::gx::{Series,DeviceRanges};
+   egui::ComboBox::from_id_salt("gx_series").selected_text(format!("{:?}",i.gx_series)).show_ui(ui,|ui|{for k in [Series::Legacy,Series::Q,Series::IqR]{change|=ui.selectable_value(&mut i.gx_series,k,format!("{k:?}")).changed();}});
+   ui.label("Q/iQ-R use hexadecimal X/Y; confirm configured device limits against the target CPU.");
+   if i.gx_series!=Series::Legacy{
+    let mut custom=i.gx_ranges.is_some();if ui.checkbox(&mut custom,"Custom device limits").changed(){i.gx_ranges=if custom{Some(softplc_core::gx::Config::new(softplc_core::gx::XyRadix::Hexadecimal).with_series(i.gx_series).limits())}else{None};change=true;}
+    if let Some(DeviceRanges{x_max,y_max,m_max,d_max})=&mut i.gx_ranges{ui.horizontal_wrapped(|ui|{for(n,v)in [("X max (decimal)",x_max),("Y max (decimal)",y_max),("M max",m_max),("D max",d_max)]{ui.label(n);change|=ui.add(egui::DragValue::new(v)).changed();}});}
+   }else{i.gx_ranges=None;}
+  }
   if change{self.dirty=true;self.imported=None;}
   if ui.button("Inspect export").clicked(){match i.inspect(){Ok(x)=>{if !x.executable.contains(&i.selected){i.selected=x.executable.first().cloned().unwrap_or_default();}self.notice=format!("Imported {} blocks / {} tags or devices",x.blocks.len(),x.tags);self.imported=Some(x);self.dirty=true;},Err(e)=>{self.imported=None;self.notice=e;}}}
   if let Some(x)=&self.imported{egui::ComboBox::from_id_salt("import_block").selected_text(&i.selected).show_ui(ui,|ui|{for b in &x.executable{self.dirty|=ui.selectable_value(&mut i.selected,b.clone(),b).changed();}});}
   ui.horizontal(|ui|{ui.label("Selected block");self.dirty|=ui.text_edit_singleline(&mut i.selected).changed();});
   ui.horizontal(|ui|{ui.label("Instance DB (TIA FB only)");self.dirty|=ui.text_edit_singleline(&mut i.instance_db).changed();});
+  if matches!(i.kind,ImportKind::TiaXml|ImportKind::TiaZip){
+   ui.separator();ui.heading("Imported OB schedule");ui.label("Empty schedule uses selected block. Otherwise assign explicit startup/main/cyclic timing; no inferred hardware events.");
+   if ui.button("+ Scheduled OB").clicked()&&i.tia_schedule.len()<64{i.tia_schedule.push(ImportedOb{number:1,kind:ObKind::Main,period_ms:10,priority:1,watchdog_ms:100});self.dirty=true;}
+   let mut del=None;
+   for(j,o)in i.tia_schedule.iter_mut().enumerate(){ui.push_id(("schedule",j),|ui|{ui.horizontal_wrapped(|ui|{
+    ui.label("OB");self.dirty|=ui.add(egui::DragValue::new(&mut o.number).range(1..=65535)).changed();
+    egui::ComboBox::from_id_salt("kind").selected_text(format!("{:?}",o.kind)).show_ui(ui,|ui|{for k in [ObKind::Startup,ObKind::Main,ObKind::Cyclic]{self.dirty|=ui.selectable_value(&mut o.kind,k,format!("{k:?}")).changed();}});
+    ui.label("Period ms");self.dirty|=ui.add(egui::DragValue::new(&mut o.period_ms).range(1..=60000)).changed();
+    ui.label("Priority");self.dirty|=ui.add(egui::DragValue::new(&mut o.priority).range(0..=99)).changed();
+    ui.label("Watchdog ms");self.dirty|=ui.add(egui::DragValue::new(&mut o.watchdog_ms).range(1..=60000)).changed();if ui.small_button("Remove").clicked(){del=Some(j);}
+   });});}if let Some(j)=del{i.tia_schedule.remove(j);self.dirty=true;}
+  }
  }
  fn communication(&mut self,ui:&mut egui::Ui,s:&Snapshot){
   ui.heading("Native communication");
