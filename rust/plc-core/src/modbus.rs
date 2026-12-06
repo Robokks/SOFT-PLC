@@ -2,18 +2,19 @@
 use crate::{memory::Result,exchange::WorkerLink,memory::Value};
 use std::{io::{Read,Write},net::{SocketAddr,TcpStream},time::{Duration,Instant},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
-pub enum Area{Holding,Input}
+pub enum Area{Holding,Input,Coil,Discrete}
+impl Area{pub fn bits(self)->bool{matches!(self,Self::Coil|Self::Discrete)} pub fn read_function(self)->u8{match self{Self::Coil=>1,Self::Discrete=>2,Self::Holding=>3,Self::Input=>4}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Point{pub area:Area,pub address:u16,pub words:u16}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Group{pub area:Area,pub address:u16,pub count:u16,pub points:Vec<usize>}
 pub fn groups(points:&[Point],write:bool)->Result<Vec<Group>>{
  if points.len()>128{return Err("too many Modbus points".into());}
- let max=if write{123}else{125};let mut order:Vec<_>=(0..points.len()).collect();
+ let mut order:Vec<_>=(0..points.len()).collect();
  order.sort_by_key(|&i|(points[i].area,points[i].address));
  let mut out:Vec<Group>=Vec::new();let mut previous:Option<(Area,u32)>=None;
- for i in order{let p=points[i];let end=u32::from(p.address)+u32::from(p.words);
-  if p.words==0||p.words>max||end>65536||write&&p.area!=Area::Holding{return Err("invalid Modbus point".into());}
+ for i in order{let p=points[i];let max=if p.area.bits(){if write{1968}else{2000}}else if write{123}else{125};let end=u32::from(p.address)+u32::from(p.words);
+  if p.words==0||p.words>max||end>65536||write&&!matches!(p.area,Area::Holding|Area::Coil){return Err("invalid Modbus point".into());}
   if previous.is_some_and(|(a,e)|a==p.area&&u32::from(p.address)<e){return Err("overlapping Modbus points".into());}
   previous=Some((p.area,end));
   if let Some(g)=out.last_mut(){if g.area==p.area&&u32::from(g.address)+u32::from(g.count)==u32::from(p.address)&&g.count+p.words<=max{g.count+=p.words;g.points.push(i);continue;}}
@@ -55,20 +56,21 @@ impl<W:RtuWire> Transport for Rtu<W>{fn request(&mut self,unit:u8,pdu:&[u8],dead
  let body=reply[1..n-2].to_vec();check_reply(pdu,&body)?;Ok(body)
 }}
 #[derive(Clone,Copy,Debug)]
-pub enum Format{U16,I16,I32,F32}
-impl Format{fn words(self)->u16{match self{Self::U16|Self::I16=>1,_=>2}}}
+pub enum Format{U16,I16,I32,F32,Bool}
+impl Format{fn words(self)->u16{match self{Self::U16|Self::I16|Self::Bool=>1,_=>2}}}
 #[derive(Clone,Copy,Debug)]
 pub struct Mapping{pub area:Area,pub address:u16,pub format:Format,pub low_word_first:bool}
-impl Mapping{fn point(self)->Point{Point{area:self.area,address:self.address,words:self.format.words()}}}
-fn encode(m:Mapping,v:&Value)->Result<Vec<u8>>{
- let mut b=match (m.format,v){(Format::U16,Value::DInt(n))=>u16::try_from(*n).map_err(|_|"U16 range")?.to_be_bytes().to_vec(),(Format::I16,Value::Int(n))=>n.to_be_bytes().to_vec(),(Format::I32,Value::DInt(n))=>n.to_be_bytes().to_vec(),(Format::F32,Value::Real(n)) if n.is_finite()=>n.to_be_bytes().to_vec(),_=>return Err("Modbus output type mismatch".into())};
+impl Mapping{pub(crate) fn point(self)->Point{Point{area:self.area,address:self.address,words:self.format.words()}}}
+pub(crate) fn encode(m:Mapping,v:&Value)->Result<Vec<u8>>{
+ let mut b=match (m.format,v){(Format::Bool,Value::Bool(b))=>vec![0,u8::from(*b)],(Format::U16,Value::DInt(n))=>u16::try_from(*n).map_err(|_|"U16 range")?.to_be_bytes().to_vec(),(Format::I16,Value::Int(n))=>n.to_be_bytes().to_vec(),(Format::I32,Value::DInt(n))=>n.to_be_bytes().to_vec(),(Format::F32,Value::Real(n)) if n.is_finite()=>n.to_be_bytes().to_vec(),_=>return Err("Modbus output type mismatch".into())};
  if m.low_word_first&&b.len()==4{b.rotate_left(2);}Ok(b)
 }
-fn decode(m:Mapping,b:&[u8])->Result<Value>{let mut a=[0;4];a[..b.len()].copy_from_slice(b);if m.low_word_first&&b.len()==4{a.rotate_left(2);}Ok(match m.format{Format::U16=>Value::DInt(i32::from(u16::from_be_bytes([a[0],a[1]]))),Format::I16=>Value::Int(i16::from_be_bytes([a[0],a[1]])),Format::I32=>Value::DInt(i32::from_be_bytes(a)),Format::F32=>{let n=f32::from_be_bytes(a);if !n.is_finite(){return Err("nonfinite Modbus REAL".into());}Value::Real(n)}})}
+pub(crate) fn decode(m:Mapping,b:&[u8])->Result<Value>{let mut a=[0;4];a[..b.len()].copy_from_slice(b);if m.low_word_first&&b.len()==4{a.rotate_left(2);}Ok(match m.format{Format::Bool=>match u16::from_be_bytes([a[0],a[1]]){0=>Value::Bool(false),1=>Value::Bool(true),_=>return Err("invalid BOOL register".into())},Format::U16=>Value::DInt(i32::from(u16::from_be_bytes([a[0],a[1]]))),Format::I16=>Value::Int(i16::from_be_bytes([a[0],a[1]])),Format::I32=>Value::DInt(i32::from_be_bytes(a)),Format::F32=>{let n=f32::from_be_bytes(a);if !n.is_finite(){return Err("nonfinite Modbus REAL".into());}Value::Real(n)}})}
 pub struct Device{unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,rg:Vec<Group>,wg:Vec<Group>,link:WorkerLink,period:Duration,timeout:Duration,next:Instant,armed:Option<u64>}
 impl Device{
  pub fn new(unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,link:WorkerLink,period:Duration,timeout:Duration)->Result<Self>{
   if !(1..=247).contains(&unit)||period<Duration::from_millis(5)||period>Duration::from_secs(60)||timeout<Duration::from_millis(10)||timeout>Duration::from_secs(5){return Err("invalid Modbus device configuration".into());}
+  if reads.iter().chain(&writes).any(|m|m.area.bits()&&!matches!(m.format,Format::Bool)){return Err("bit mapping requires BOOL".into());}
   let rg=groups(&reads.iter().map(|m|m.point()).collect::<Vec<_>>(),false)?;let wg=groups(&writes.iter().map(|m|m.point()).collect::<Vec<_>>(),true)?;
   Ok(Self{unit,reads,writes,rg,wg,link,period,timeout,next:Instant::now(),armed:None})
  }
@@ -81,15 +83,21 @@ impl Device{
    let encoded=self.writes.iter().zip(&image.values).map(|(&m,v)|encode(m,&if enabled{v.clone()}else{v.zero()})).collect::<Result<Vec<_>>>()?;
    for g in &self.wg{
     if self.link.epoch()!=epoch{return Err("I/O generation changed".into());}
-    let mut p=vec![16];p.extend(g.address.to_be_bytes());p.extend(g.count.to_be_bytes());p.push((g.count*2)as u8);
-    for &i in &g.points{p.extend(&encoded[i]);}
+    let mut p=vec![if g.area.bits(){if g.count==1{5}else{15}}else{16}];p.extend(g.address.to_be_bytes());
+    if p[0]==5{p.extend(if encoded[g.points[0]][1]!=0{[255,0]}else{[0,0]});}
+    else if p[0]==15{
+      p.extend(g.count.to_be_bytes());let n=usize::from(g.count).div_ceil(8);p.push(n as u8);p.resize(6+n,0);
+      for (bit,&i) in g.points.iter().enumerate(){if encoded[i][1]!=0{p[6+bit/8]|=1<<(bit%8);}}
+    }else{p.extend(g.count.to_be_bytes());p.push((g.count*2)as u8);for &i in &g.points{p.extend(&encoded[i]);}}
     let reply=t.request(self.unit,&p,deadline)?;if reply!=p[..5]{return Err("Modbus write acknowledgement mismatch".into());}
    }
    let mut values=vec![Value::Int(0);self.reads.len()];
    for g in &self.rg{
-    let mut p=vec![if g.area==Area::Holding{3}else{4}];p.extend(g.address.to_be_bytes());p.extend(g.count.to_be_bytes());
-    let reply=t.request(self.unit,&p,deadline)?;if reply.len()!=2+usize::from(g.count)*2||reply[0]!=p[0]||reply[1]!= (g.count*2)as u8{return Err("Modbus read byte count mismatch".into());}
-    for &i in &g.points{let m=self.reads[i];let start=2+usize::from(m.address-g.address)*2;values[i]=decode(m,&reply[start..start+usize::from(m.format.words())*2])?;}
+    let mut p=vec![g.area.read_function()];p.extend(g.address.to_be_bytes());p.extend(g.count.to_be_bytes());
+    let size=if g.area.bits(){usize::from(g.count).div_ceil(8)}else{usize::from(g.count)*2};
+    let reply=t.request(self.unit,&p,deadline)?;if reply.len()!=2+size||reply[0]!=p[0]||usize::from(reply[1])!=size{return Err("Modbus read byte count mismatch".into());}
+    for &i in &g.points{let m=self.reads[i];let offset=usize::from(m.address-g.address);
+      values[i]=if g.area.bits(){Value::Bool(reply[2+offset/8]&(1<<(offset%8))!=0)}else{let start=2+offset*2;decode(m,&reply[start..start+usize::from(m.format.words())*2])?};}
    }
    if !self.link.publish(epoch,&values)?{return Err("stale Modbus reply".into());}Ok(())
   })();
