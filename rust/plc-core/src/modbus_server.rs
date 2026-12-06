@@ -1,5 +1,5 @@
 //! Mapped Modbus slave PDU handler and bounded TCP listener. No scan-thread sockets.
-use crate::{memory::{Result,Value},exchange::WorkerLink,modbus::{Area,Mapping,Format,Handshake,groups,encode,decode,crc16}};
+use crate::{memory::{Result,Value},exchange::{WorkerLink,Failure},modbus::{Area,Mapping,Format,Handshake,groups,encode,decode,crc16}};
 use std::{collections::BTreeMap,io::{Read,Write},net::{TcpListener,TcpStream,SocketAddr},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 type Mb<T>=std::result::Result<T,u8>;
 fn word(p:&[u8],i:usize)->u16{u16::from_be_bytes([p[i],p[i+1]])}
@@ -31,9 +31,9 @@ impl Slave{
   let now=self.link.epoch();
   if now!=self.epoch{self.epoch=now;for v in &mut self.values{*v=v.zero();}self.owners.fill(None);self.sessions.clear();}
   self.sessions.retain(|_,s|s.at.elapsed()<self.lease);
-  let mut expired=false;
-  for (i,owner) in self.owners.iter_mut().enumerate(){if owner.is_some_and(|(_,t)|t.elapsed()>=self.lease){*owner=None;self.values[i]=self.values[i].zero();expired=true;}}
-  if expired{self.link.publish(self.epoch,&self.values)?;}
+  let mut expired=false;let policy=self.link.failure_policy();
+  for (i,owner) in self.owners.iter_mut().enumerate(){if owner.is_some_and(|(_,t)|t.elapsed()>=self.lease){*owner=None;if policy==Failure::Zero{self.values[i]=self.values[i].zero();}expired=true;}}
+  if expired{match policy{Failure::Fault=>self.link.failed(self.epoch)?,Failure::Zero|Failure::Hold=>{self.link.publish(self.epoch,&self.values)?;}}}
   Ok(())
  }
  fn commit(&mut self,peer:u64,changes:&BTreeMap<usize,Value>)->Mb<()>{
@@ -63,7 +63,7 @@ impl Slave{
     if area==Area::Holding{if let Some(h)=self.handshake{
      let location=addr+j;
      if location==h.request||location==h.ack||h.ready==Some(location){
-      let val=if h.ready==Some(location){1}else{self.sessions.get(&peer).map_or(0,|s|s.ack)};
+      let val=if h.ready==Some(location){u16::from(self.link.ready())}else{self.sessions.get(&peer).map_or(0,|s|s.ack)};
       let i=2+usize::from(j)*2;reply[i..i+2].copy_from_slice(&val.to_be_bytes());continue;
      }
     }}
@@ -77,6 +77,7 @@ impl Slave{
    return Ok(reply);
   }
   if !matches!(f,5|6|15|16){return Err(1);}
+  if !self.link.ready(){return Err(4);}
   if p.len()<5{return Err(3);}
   let area=if f==5||f==15{Area::Coil}else{Area::Holding};let addr=word(p,1);
   let count=if matches!(f,5|6){if p.len()!=5{return Err(3);}1}else{

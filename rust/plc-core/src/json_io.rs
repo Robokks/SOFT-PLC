@@ -1,5 +1,5 @@
 //! Native version-1 JSON process-image protocol over TCP and UDP.
-use crate::{exchange::WorkerLink,memory::{Value,Result}};
+use crate::{exchange::{WorkerLink,Failure},memory::{Value,Result}};
 use serde_json::{Value as J,Map,json};
 use std::{collections::{BTreeMap,VecDeque,HashSet},io::{Read,Write},net::{SocketAddr,TcpListener,TcpStream,UdpSocket},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 pub const MAX_FRAME:usize=65536;
@@ -83,7 +83,7 @@ impl Server{
   let now=Instant::now();let expired:Vec<_>=self.peers.iter().filter(|(_,p)|p.expires<=now).map(|(k,_)|k.clone()).collect();
   for k in expired{self.peers.remove(&k);self.retired.push_back(k.clone());if self.retired.len()>128{self.retired.pop_front();}
   }
-  let mut changed=false;for (i,owner) in self.owners.iter_mut().enumerate(){if owner.as_ref().is_some_and(|(_,until)|*until<=now){*owner=None;self.values[i]=self.values[i].zero();changed=true;}}if changed{let _=self.link.publish(self.epoch,&self.values);}
+  let mut changed=false;let policy=self.link.failure_policy();for (i,owner) in self.owners.iter_mut().enumerate(){if owner.as_ref().is_some_and(|(_,until)|*until<=now){*owner=None;if policy==Failure::Zero{self.values[i]=self.values[i].zero();}changed=true;}}if changed{match policy{Failure::Fault=>{let _=self.link.failed(self.epoch);},Failure::Zero|Failure::Hold=>{let _=self.link.publish(self.epoch,&self.values);}}}
  }
  pub fn exchange(&mut self,v:J,limit:usize)->Result<J>{
   self.maintain();let id=v["session"].as_str().ok_or("missing session")?.to_owned();
@@ -96,12 +96,13 @@ impl Server{
    if p.seq.checked_add(1)!=Some(seq){return Err("out-of-order sequence".into());}
   }else if seq!=1||enable||self.peers.len()>=self.max{return Err("new session requires disabled sequence 1 or capacity exceeded".into());}
   let map=v["outputs"].as_object().ok_or("missing output map")?;if map.len()>128{return Err("too many channels".into());}
+  if !self.link.ready()&&!map.is_empty(){return Err("CPU fault: writes disabled".into());}
   let mut staged=self.values.clone();let mut touched=Vec::new();
   if !map.is_empty(){
    for (n,j) in map{let i=self.inputs.iter().position(|x|x==n).ok_or("unknown writable channel")?;if self.owners[i].as_ref().is_some_and(|(x,_)|x!=&id){return Err("input tag owned by another session".into());}let x=decode(j,&self.values[i])?;staged[i]=if enable{x}else{x.zero()};touched.push(i);}
   }
   let image=self.link.output()?;if image.epoch!=self.epoch{return Err("CPU generation changed".into());}
-  let reply=json!({"version":1,"session":id,"ack":seq,"ready":true,"outputs_enabled":image.enabled,"inputs":pack(&self.outputs,&image.values)?});
+  let reply=json!({"version":1,"session":id,"ack":seq,"ready":self.link.ready(),"outputs_enabled":image.enabled,"inputs":pack(&self.outputs,&image.values)?});
   bytes(&reply,limit)?; // validate response before committing inputs
   if !map.is_empty(){if !self.link.publish(self.epoch,&staged)?{return Err("stale I/O generation".into());}self.values=staged;let until=Instant::now()+self.lease.min(Duration::from_millis(lease));for i in touched{self.owners[i]=Some((id.clone(),until));}}
   self.peers.insert(id,Peer{seq,request:v,reply:reply.clone(),epoch:self.epoch,expires:Instant::now()+self.lease.min(Duration::from_millis(lease))});Ok(reply)

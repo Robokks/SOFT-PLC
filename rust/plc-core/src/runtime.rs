@@ -11,7 +11,7 @@ pub trait Program{
     fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.execute(m,elapsed)}
     fn reset(&mut self)->Result<()>{Ok(())}
 }
-pub trait Io{fn read_inputs(&mut self,m:&mut Memory)->Result<()>;fn write_outputs(&mut self,m:&Memory)->Result<()>;fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.write_outputs(m)}}
+pub trait Io{fn set_fault(&mut self,_:bool){} fn read_inputs(&mut self,m:&mut Memory)->Result<()>;fn write_outputs(&mut self,m:&Memory)->Result<()>;fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.write_outputs(m)}}
 pub struct VirtualIo;
 impl Io for VirtualIo{fn read_inputs(&mut self,_:&mut Memory)->Result<()>{Ok(())}fn write_outputs(&mut self,_:&Memory)->Result<()>{Ok(())}}
 pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,state:State,fault:Option<String>,period:Duration,watchdog:Duration,previous:Option<Instant>,next:Option<Instant>}
@@ -27,7 +27,7 @@ impl<P:Program,I:Io> Runtime<P,I>{
     pub fn diagnostics(&self)->&Diagnostics{&self.diagnostics}
     pub fn fault(&self)->Option<&str>{self.fault.as_deref()}
     fn safe(&mut self)->Result<()>{self.memory.zero_outputs();self.io.safe_outputs(&self.memory)}
-    fn fail(&mut self,e:String)->String{self.state=State::Fault;let e=match self.safe(){Ok(())=>e,Err(s)=>format!("{e}; zero output delivery failed: {s}")};self.fault=Some(e.clone());e}
+    fn fail(&mut self,e:String)->String{self.state=State::Fault;self.io.set_fault(true);let e=match self.safe(){Ok(())=>e,Err(s)=>format!("{e}; zero output delivery failed: {s}")};self.fault=Some(e.clone());e}
     pub fn start(&mut self)->Result<()>{
         if self.state==State::Fault{return Err("reset required".into());}if self.state==State::Run{return Ok(());}
         if let Err(e)=self.safe(){return Err(self.fail(e));}
@@ -36,7 +36,7 @@ impl<P:Program,I:Io> Runtime<P,I>{
         self.state=State::Run;self.previous=None;self.next=Some(Instant::now());Ok(())
     }
     pub fn stop(&mut self)->Result<()>{if self.state!=State::Fault{self.state=State::Stop;}self.previous=None;self.next=None;self.safe().map_err(|e|self.fail(e))}
-    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.fault=None;self.previous=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
+    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.io.set_fault(false);self.fault=None;self.previous=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
     pub fn step(&mut self)->Result<()>{if self.state!=State::Stop{return Err("STOP required".into());}self.scan(false)}
     pub fn run_once(&mut self)->Result<()>{if self.state!=State::Run{return Err("RUN required".into());}self.scan(true)}
     fn scan(&mut self,publish:bool)->Result<()>{

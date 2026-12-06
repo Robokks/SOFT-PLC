@@ -28,7 +28,7 @@ fn setup()->(Memory,softplc_core::exchange::ScanLink,Server){
 
 #[test]fn disjoint_json_writers_and_atomic_conflict(){
  let mut m=Memory::default();let a=m.declare("A",Area::Input,None,Value::Int(0)).unwrap();let b=m.declare("B",Area::Input,None,Value::Int(0)).unwrap();
- let (mut scan,w)=link(&m,vec![a,b],vec![],Failure::Hold,Duration::from_secs(2)).unwrap();scan.write_outputs(&m).unwrap();
+ let (mut scan,w)=link(&m,vec![a,b],vec![],Failure::Zero,Duration::from_secs(2)).unwrap();scan.write_outputs(&m).unwrap();
  let mut s=Server::new(w,vec!["a".into(),"b".into()],vec![],Duration::from_secs(2),4).unwrap();
  let req=|id:&str,seq:u64,enabled:bool,outputs:serde_json::Value,lease:u64|serde_json::json!({"version":1,"session":id.repeat(32),"seq":seq,"outputs_enabled":enabled,"lease_ms":lease,"outputs":outputs});
  for (id,key) in [("a","a"),("b","b")]{let mut map=serde_json::Map::new();map.insert(key.into(),1.into());s.exchange(req(id,1,false,map.into(),1000),MAX_FRAME).unwrap();}

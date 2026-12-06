@@ -3,7 +3,7 @@ use std::time::{Duration,Instant};
 const H:Handshake=Handshake{request:100,ack:101,ready:Some(102)};
 fn setup()->(Memory,softplc_core::exchange::ScanLink,Slave){
  let mut m=Memory::default();let a=m.declare("A",M::Input,None,Value::Bool(false)).unwrap();let b=m.declare("B",M::Input,None,Value::Bool(false)).unwrap();let q=m.declare("Q",M::Output,None,Value::Int(42)).unwrap();
- let (mut scan,w)=link(&m,vec![a,b],vec![q],Failure::Hold,Duration::from_secs(2)).unwrap();scan.write_outputs(&m).unwrap();
+ let (mut scan,w)=link(&m,vec![a,b],vec![q],Failure::Zero,Duration::from_secs(2)).unwrap();scan.write_outputs(&m).unwrap();
  let map=|address|Mapping{area:Area::Coil,address,format:Format::Bool,low_word_first:false};
  let s=Slave::new(1,w,vec![map(0),map(1)],vec![Mapping{area:Area::Input,address:0,format:Format::I16,low_word_first:false}],Duration::from_secs(1)).unwrap().with_handshake(H).unwrap();(m,scan,s)
 }
@@ -56,4 +56,29 @@ fn device_retry<T:Transport>(inner:T,mut m:Memory,mut scan:softplc_core::exchang
  assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(false));assert_eq!(m.read(m.find("B").unwrap()).unwrap(),&Value::Bool(true));assert_eq!(s.pdu(1,&[3,0,101,0,1]),vec![3,2,0,0]);
  assert_eq!(s.pdu(3,&[5,0,0,255,0])[0],5);assert_eq!(s.pdu(3,&[6,0,100,0,1])[0],6);scan.read_inputs(&mut m).unwrap();
  assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(true));
+}
+
+#[test]fn ready_register_tracks_actual_cpu_fault(){
+ use softplc_core::{runtime::{Runtime,Program,State},memory::Result};
+ struct Failing;
+ impl Program for Failing{fn execute(&mut self,_:&mut Memory,_:Duration)->Result<()>{Err("test CPU fault".into())}}
+ let (m,scan,mut s)=setup();
+ let mut r=Runtime::new(m,Failing,scan,Duration::from_millis(10),Duration::from_secs(1)).unwrap();
+ assert_eq!(s.pdu(1,&[3,0,102,0,1]),vec![3,2,0,1]);
+ r.start().unwrap();assert!(r.run_once().is_err());assert_eq!(r.state(),State::Fault);
+ assert_eq!(s.pdu(1,&[3,0,102,0,1]),vec![3,2,0,0]);assert_eq!(s.pdu(1,&[5,0,0,255,0]),vec![133,4]);
+ r.stop().unwrap();assert_eq!(s.pdu(1,&[3,0,102,0,1]),vec![3,2,0,0]);
+ r.reset().unwrap();assert_eq!(s.pdu(1,&[3,0,102,0,1]),vec![3,2,0,1]);
+}
+#[test]fn expired_lease_policy_hold_and_fault(){
+ for policy in [Failure::Hold,Failure::Fault]{
+  let mut m=Memory::default();let a=m.declare("A",M::Input,None,Value::Bool(false)).unwrap();
+  let (mut scan,w)=link(&m,vec![a],vec![],policy,Duration::from_secs(2)).unwrap();scan.write_outputs(&m).unwrap();
+  let mut s=Slave::new(1,w,vec![Mapping{area:Area::Coil,address:0,format:Format::Bool,low_word_first:false}],vec![],Duration::from_millis(30)).unwrap();
+  assert_eq!(s.pdu(1,&[5,0,0,255,0])[0],5);scan.read_inputs(&mut m).unwrap();
+  std::thread::sleep(Duration::from_millis(60));s.maintain().unwrap();
+  if policy==Failure::Fault{assert!(scan.read_inputs(&mut m).is_err());}
+  else{scan.read_inputs(&mut m).unwrap();assert_eq!(m.read(a).unwrap(),&Value::Bool(true));}
+  assert_eq!(s.pdu(2,&[5,0,0,0,0])[0],5);
+ }
 }
