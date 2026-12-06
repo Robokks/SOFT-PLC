@@ -51,3 +51,11 @@ POST attempts targeting simulated inputs or physical outputs. Non-local Host
 headers are also rejected with 403. The independent smoke test parses the
 complete HTTP response across TCP segments and verifies that attempted
 writes leave the original PLC values unchanged.
+
+HTTP rejection delivery: consume up to 8192 declared body bytes with a
+one-second body deadline before returning the method/Host rejection. The
+body is discarded, never applied to PLC memory. Duplicate/invalid lengths,
+unsupported Transfer-Encoding/Expect, oversized or incomplete bodies are
+rejected. Explicit write-side TCP shutdown follows the response to avoid
+losing the rejection on normal close. Regression exercises both combined
+and separately transmitted POST headers/body on Linux and Windows.

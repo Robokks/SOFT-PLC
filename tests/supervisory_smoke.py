@@ -15,7 +15,7 @@ from asyncua import Client, ua
 # Windows CI can redirect stdout to CP1252. Keep diagnostics lossless
 # even on a console that cannot represent a PLC string's Unicode characters.
 for stream in (sys.stdout, sys.stderr):
-    stream.reconfigure(errors="backslashreplace")
+    stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 exe = pathlib.Path(sys.argv[1]).resolve()
 project = pathlib.Path(sys.argv[2]).resolve()
@@ -26,9 +26,19 @@ def ports():
 def http(port,path="/"):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=3) as r:
         return r.read()
-def assert_forbidden(port, request, expected_body):
+def assert_forbidden(port, request, expected_body, fragmented=False):
     with socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
-        sock.sendall(request)
+        if fragmented:
+            header,body=request.split(b"\r\n\r\n",1)
+            sock.sendall(header+b"\r\n\r\n")
+            # Exercise delayed request body; do not half-close the client,
+            # retry an aborted connection, or accept a missing 403.
+            time.sleep(0.05)
+            sock.sendall(body[:1])
+            time.sleep(0.05)
+            sock.sendall(body[1:])
+        else:
+            sock.sendall(request)
         response=HTTPResponse(sock)
         try:
             response.begin()
@@ -142,6 +152,7 @@ async def test():
                         request=(f"POST /api/tags HTTP/1.1\r\nHost: 127.0.0.1:{hmi}\r\n"
                                  f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode("ascii")+body
                         assert_forbidden(hmi, request, b"HMI is read-only")
+                        assert_forbidden(hmi, request, b"HMI is read-only", fragmented=True)
                     await expect_value(node("Start"), "Start", True)
                     await expect_value(node("Motor"), "Motor", True)
                     after=json.loads(http(hmi,"/api/tags"))

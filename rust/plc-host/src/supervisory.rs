@@ -131,7 +131,7 @@ impl Drop for Services{fn drop(&mut self){
  for t in self.threads.drain(..){let _=t.join();}
 }}
 fn response(s:&mut TcpStream,status:&str,ty:&str,body:&[u8])->std::io::Result<()>{
- let header=format!("HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\r\n",body.len());s.write_all(header.as_bytes())?;s.write_all(body)
+ let header=format!("HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\r\n",body.len());s.write_all(header.as_bytes())?;s.write_all(body)?;s.shutdown(std::net::Shutdown::Write)
 }
 fn http(s:&mut TcpStream,shared:&Shared)->std::io::Result<()>{
  s.set_read_timeout(Some(Duration::from_millis(250)))?;s.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -144,8 +144,40 @@ fn http(s:&mut TcpStream,shared:&Shared)->std::io::Result<()>{
  let end=b.windows(4).position(|x|x==b"\r\n\r\n").ok_or_else(||std::io::Error::other("missing HTTP header terminator"))?;
  if end+4>8192{return response(s,"400 Bad Request","text/plain",b"Invalid request");}
  let Ok(req)=std::str::from_utf8(&b[..end])else{return response(s,"400 Bad Request","text/plain",b"Invalid request");};
- let mut lines=req.split("\r\n");let first=lines.next().unwrap_or("");let mut host=None;
- for l in lines.take_while(|l|!l.is_empty()){if let Some((k,v))=l.split_once(':'){if k.eq_ignore_ascii_case("host"){if host.is_some(){return response(s,"400 Bad Request","text/plain",b"Duplicate host");}host=Some(v.trim());}}}
+ let mut lines=req.split("\r\n");let first=lines.next().unwrap_or("");let mut host=None;let mut content_length=None;
+ for l in lines.take_while(|l|!l.is_empty()){
+  let Some((k,v))=l.split_once(':')else{return response(s,"400 Bad Request","text/plain",b"Invalid header");};
+  if k.eq_ignore_ascii_case("host"){
+   if host.is_some(){return response(s,"400 Bad Request","text/plain",b"Duplicate host");}host=Some(v.trim());
+  }else if k.eq_ignore_ascii_case("content-length"){
+   let v=v.trim();
+   if content_length.is_some()||v.is_empty()||!v.bytes().all(|c|c.is_ascii_digit()){return response(s,"400 Bad Request","text/plain",b"Invalid Content-Length");}
+   let Ok(n)=v.parse::<usize>()else{return response(s,"400 Bad Request","text/plain",b"Invalid Content-Length");};
+   if n>8192{return response(s,"413 Payload Too Large","text/plain",b"Request body limit");}content_length=Some(n);
+  }else if k.eq_ignore_ascii_case("transfer-encoding"){
+   return response(s,"400 Bad Request","text/plain",b"Transfer-Encoding not supported");
+  }else if k.eq_ignore_ascii_case("expect"){
+   return response(s,"417 Expectation Failed","text/plain",b"Expect not supported");
+  }
+ }
+ // A body may arrive in a separate TCP segment. Consume only the bounded,
+ // declared bytes, without interpreting them or writing any PLC tag. Closing
+ // with unread request data can reset TCP and discard the 403 on Windows.
+ let mut remaining=content_length.unwrap_or(0).saturating_sub(b.len()-(end+4));
+ let body_deadline=Instant::now()+Duration::from_secs(1);
+ while remaining>0{
+  let left=body_deadline.saturating_duration_since(Instant::now());
+  if left.is_zero(){return response(s,"408 Request Timeout","text/plain",b"Incomplete request body");}
+  s.set_read_timeout(Some(left.min(Duration::from_millis(250))))?;
+  let take=remaining.min(chunk.len());
+  match s.read(&mut chunk[..take]){
+   Ok(0)=>return response(s,"400 Bad Request","text/plain",b"Incomplete request body"),
+   Ok(n)=>remaining-=n,
+   Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>continue,
+   Err(e)=>return Err(e),
+  }
+ }
+
  let port=s.local_addr()?.port();let expected=format!("127.0.0.1:{port}");let localhost=format!("localhost:{port}");
  if host!=Some(expected.as_str())&&host!=Some(localhost.as_str()){return response(s,"403 Forbidden","text/plain",b"Loopback host required");}
  // The HMI is intentionally read-only. Reject every non-GET method,
