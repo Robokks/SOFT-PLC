@@ -3,10 +3,10 @@ use eframe::egui::{self,Color32,RichText};
 use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported},worker::{Worker,Command,Snapshot}};
 use softplc_core::runtime::State;
 use std::{path::Path,time::Duration};
-struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32}
+struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32}
 #[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics}
 impl Studio{
- fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0}}
+ fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0,core:None,realtime:false,fifo_priority:1}}
  fn command(&mut self,c:Command){if let Err(e)=self.worker.send(c){self.notice=e;}}
  fn changed(&mut self){self.dirty=true;self.imported=None;}
  fn file_result(&mut self,r:Result<(),String>,success:&str){self.notice=r.err().unwrap_or_else(||success.into());}
@@ -132,7 +132,22 @@ impl eframe::App for Studio{
   egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(&s.message);if !self.notice.is_empty(){ui.separator();ui.label(&self.notice);}ui.separator();ui.label(format!("Scans {} | last {} us",s.cycles,s.scan_us));});});
   egui::CentralPanel::default().show(ctx,|ui|{
    ui.horizontal(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
-   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Last scan: {} us | max: {} us | overruns: {}",s.scan_us,s.max_us,s.overruns));if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label("Communication: disconnected — offline simulation only. No TCP/UDP/gRPC/Modbus endpoint is opened.");}}
+   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Scan us — last {} | min {} | mean {} | max {}",s.scan_us,s.min_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_us,s.max_us));
+    ui.label(format!("Wake lateness us — last {} | min {} | mean {} | max {}",s.jitter_us,s.min_jitter_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_jitter_us,s.max_jitter_us));
+    ui.label(format!("Wake samples {} | execution overruns {} | missed releases {} | coalescing events {}",s.wake_samples,s.overruns,s.missed_releases,s.resyncs));
+    ui.separator();ui.heading("Scan thread scheduling");
+    ui.label(format!("Configured: {:?} | applied: {}",s.scheduling,s.scheduling_active));
+    ui.add_enabled_ui(s.state!=State::Run,|ui|{
+     egui::ComboBox::from_id_salt("affinity_core").selected_text(self.core.map(|n|format!("CPU {n}")).unwrap_or_else(||"OS managed".into())).show_ui(ui,|ui|{
+      ui.selectable_value(&mut self.core,None,"OS managed");for &n in &s.available_cores{ui.selectable_value(&mut self.core,Some(n),format!("CPU {n}"));}
+     });
+     ui.checkbox(&mut self.realtime,"Opt in to OS real-time priority");
+     #[cfg(target_os="linux")]ui.horizontal(|ui|{ui.label("FIFO priority");ui.add(egui::DragValue::new(&mut self.fifo_priority).range(1..=99));});
+     #[cfg(windows)]ui.colored_label(Color32::LIGHT_RED,"Windows REALTIME_PRIORITY_CLASS affects the whole Studio process. Can starve other applications.");
+     #[cfg(target_os="linux")]ui.colored_label(Color32::LIGHT_RED,"SCHED_FIFO can starve ordinary tasks. Use a dedicated non-system CPU and low priority.");
+     ui.label("Requires OS permission. Failed requests prevent RUN; default scheduling is unchanged.");
+     if ui.button("Apply for next RUN").clicked(){self.command(Command::Configure(softplc_platform::Config{core:self.core,realtime:self.realtime,fifo_priority:self.fifo_priority}));}
+    });if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label("Communication: disconnected — offline simulation only. No TCP/UDP/gRPC/Modbus endpoint is opened.");}}
   });
   if self.smoke{self.frames+=1;if self.frames>=3{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}}
  }

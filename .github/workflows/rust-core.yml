@@ -21,6 +21,17 @@ jobs:
       - run: rustup update stable
       - run: cargo +stable test --workspace
       - run: cargo +stable build --workspace --release
+      - name: Release scan timing benchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +stable run --release -p softplc-core --example scan_benchmark -- --scans 12 > scan-timing.csv
+          cat scan-timing.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-timing-${{ matrix.os }}
+          path: scan-timing.csv
+          if-no-files-found: error
       - name: Native Studio GUI smoke (Linux)
         if: runner.os == 'Linux'
         run: timeout 30s xvfb-run -a -s '-screen 0 1280x1024x24' env LIBGL_ALWAYS_SOFTWARE=1 RUST_BACKTRACE=1 target/release/softplc-studio --smoke

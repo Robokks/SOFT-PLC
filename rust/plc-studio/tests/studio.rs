@@ -34,3 +34,15 @@ fn wait(w:&Worker,f:impl Fn(&softplc_studio::worker::Snapshot)->bool){let start=
  std::fs::write(&path,csv).unwrap();let import=Import{kind:ImportKind::GxCsv,path:path.to_string_lossy().into(),selected:"MAIN".into(),instance_db:String::new(),hex_xy:false,timer_base_ms:100};assert_eq!(import.inspect().unwrap().executable,vec!["MAIN"]);
  let p=Project{import:Some(import),..Default::default()};let mut c=p.compile().unwrap();std::fs::remove_file(path).unwrap();c.set_virtual_input("X0",Value::Bool(true)).unwrap();c.start().unwrap();c.run_once().unwrap();assert_eq!(val(&c,"Y0"),Value::Bool(true));
 }
+
+#[test]fn scheduling_and_paced_metrics_in_worker(){
+ let w=Worker::new();
+ wait(&w,|s|!s.available_cores.is_empty());
+ let core=w.snapshot().available_cores[0];
+ w.send(Command::Configure(softplc_platform::Config{core:Some(core),realtime:false,fifo_priority:1})).unwrap();
+ wait(&w,|s|s.scheduling.core==Some(core));
+ w.send(Command::Build(Project::default())).unwrap();wait(&w,|s|s.loaded);
+ w.send(Command::Run).unwrap();wait(&w,|s|s.scheduling_active&&s.wake_samples>=2);
+ let s=w.snapshot();assert!(s.min_us.unwrap()<=s.mean_us&&s.mean_us<=s.max_us);
+ w.send(Command::Stop).unwrap();wait(&w,|s|s.state==State::Stop&&!s.scheduling_active);
+}

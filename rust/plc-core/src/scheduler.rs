@@ -58,26 +58,27 @@ impl Scheduler {
         let start=Instant::now();
         let deadline=ancestor.map_or(start+c.watchdog,|a|a.min(start+c.watchdog));
         let mut entry=self.tasks[i].entry.take().ok_or("OB already active")?;
+        // Cache the earliest eligible interrupt; avoid walking every OB on
+        // every VM instruction. Recompute only after an interrupt dispatch.
+        let mut next_interrupt=if preempt{self.next_interrupt(c.priority)}else{None};
+        let mut checkpoint=|m:&mut Memory|->Result<()>{
+            let now=Instant::now();
+            if now>=deadline{return Err("active OB watchdog exceeded".into());}
+            if let Some(due)=next_interrupt{
+                let clock=base_us.saturating_add(now.saturating_duration_since(base).as_micros());
+                if clock>=due{
+                    self.service(m,clock,base_us,base,Some(c.priority),Some(deadline))?;
+                    next_interrupt=self.next_interrupt(c.priority);
+                    if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                }
+            }
+            Ok(())
+        };
         let result=match &mut entry{
             Entry::Callback(f)=>f(m,elapsed),
-            Entry::Compiled(vm)=>vm.scan_checkpoint(m,elapsed,|m|{
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                Ok(())
-            }),
-            Entry::Sequential(chart)=>chart.scan_checkpoint(m,elapsed,&mut |m|{
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                Ok(())
-            }),
-            Entry::Mixed(program)=>program.scan_checkpoint(m,elapsed,&mut |m|{
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
-                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
-                Ok(())
-            }),
+            Entry::Compiled(vm)=>vm.scan_checkpoint(m,elapsed,&mut checkpoint),
+            Entry::Sequential(chart)=>chart.scan_checkpoint(m,elapsed,&mut checkpoint),
+            Entry::Mixed(program)=>program.scan_checkpoint(m,elapsed,&mut checkpoint),
         };
         self.tasks[i].entry=Some(entry);
         let d=&mut self.tasks[i].diagnostics;let took=start.elapsed();
@@ -86,6 +87,9 @@ impl Scheduler {
         if let (Some(id),Some(value))=(cycle,saved){m.write(id,value)?;}
         if Instant::now()>=deadline{return Err(format!("OB{} watchdog exceeded",c.ob));}
         result.map_err(|e|format!("OB{}: {e}",c.ob))
+    }
+    fn next_interrupt(&self,above:u8)->Option<u128>{
+        self.tasks.iter().filter(|t|t.entry.is_some()&&t.config.kind==Kind::Cyclic&&t.config.priority>above).map(|t|t.next_us).min()
     }
     fn service(&mut self,m:&mut Memory,now:u128,base_us:u128,base:Instant,above:Option<u8>,ancestor:Option<Instant>)->Result<()>{
         for i in 0..self.tasks.len(){

@@ -171,6 +171,10 @@ impl Memory {
     }
     pub fn zero_outputs(&mut self){for t in &mut self.tags{if t.area==Area::Output{t.value=t.initial.zero();}}}
     pub fn reset(&mut self){for t in &mut self.tags{t.value=t.initial.clone();}self.zero_outputs();}
+    /// Bounded monitoring snapshot; avoids cloning the entire process image.
+    pub fn watch_snapshot(&self,limit:usize)->Vec<(String,Value,bool)>{
+        self.tags.iter().take(limit).map(|t|(t.name.clone(),t.value.clone(),t.area==Area::Input)).collect()
+    }
     pub fn snapshot(&self)->Vec<(String,Value)>{self.tags.iter().map(|t|(t.name.clone(),t.value.clone())).collect()}
     pub fn image(&self,area:Area)->Vec<u8>{
         let mut b=Vec::new();
