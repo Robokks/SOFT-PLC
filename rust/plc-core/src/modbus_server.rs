@@ -1,12 +1,13 @@
 //! Mapped Modbus slave PDU handler and bounded TCP listener. No scan-thread sockets.
-use crate::{memory::{Result,Value},exchange::WorkerLink,modbus::{Area,Mapping,Format,groups,encode,decode,crc16}};
+use crate::{memory::{Result,Value},exchange::WorkerLink,modbus::{Area,Mapping,Format,Handshake,groups,encode,decode,crc16}};
 use std::{collections::BTreeMap,io::{Read,Write},net::{TcpListener,TcpStream,SocketAddr},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
 type Mb<T>=std::result::Result<T,u8>;
 fn word(p:&[u8],i:usize)->u16{u16::from_be_bytes([p[i],p[i+1]])}
 #[derive(Clone,Copy)]struct Region{input:bool,index:usize,offset:usize}
+struct Session{ack:u16,stage:BTreeMap<usize,Value>,latch:Option<Vec<Value>>,at:Instant}
 pub struct Slave{
  unit:u8,link:WorkerLink,inputs:Vec<Mapping>,outputs:Vec<Mapping>,regions:BTreeMap<(Area,u16),Region>,
- values:Vec<Value>,epoch:u64,owner:Option<(u64,Instant)>,lease:Duration,
+ values:Vec<Value>,epoch:u64,owners:Vec<Option<(u64,Instant)>>,lease:Duration,handshake:Option<Handshake>,sessions:BTreeMap<u64,Session>,
 }
 impl Slave{
  pub fn new(unit:u8,link:WorkerLink,inputs:Vec<Mapping>,outputs:Vec<Mapping>,lease:Duration)->Result<Self>{
@@ -22,16 +23,30 @@ impl Slave{
     for n in 0..m.point().words{if regions.insert((m.area,m.address+n),Region{input:is_input,index:i,offset:usize::from(n)}).is_some(){return Err("overlapping slave mapping".into());}}
    }
   }
-  let epoch=link.epoch();Ok(Self{unit,link,inputs,outputs,regions,values:itypes,epoch,owner:None,lease})
+  let epoch=link.epoch();Ok(Self{unit,link,inputs,outputs,regions,owners:vec![None;itypes.len()],values:itypes,epoch,lease,handshake:None,sessions:BTreeMap::new()})
  }
+ pub fn with_handshake(mut self,h:Handshake)->Result<Self>{h.validate(self.inputs.iter().chain(&self.outputs).copied())?;self.handshake=Some(h);Ok(self)}
  pub fn unit(&self)->u8{self.unit}
  pub fn maintain(&mut self)->Result<()>{
   let now=self.link.epoch();
-  if now!=self.epoch{self.epoch=now;for v in &mut self.values{*v=v.zero();}self.owner=None;}
-  if self.owner.is_some_and(|(_,t)|t.elapsed()>=self.lease){
-   self.owner=None;for v in &mut self.values{*v=v.zero();}
-   self.link.failed(self.epoch)?;
+  if now!=self.epoch{self.epoch=now;for v in &mut self.values{*v=v.zero();}self.owners.fill(None);self.sessions.clear();}
+  self.sessions.retain(|_,s|s.at.elapsed()<self.lease);
+  let mut expired=false;
+  for (i,owner) in self.owners.iter_mut().enumerate(){if owner.is_some_and(|(_,t)|t.elapsed()>=self.lease){*owner=None;self.values[i]=self.values[i].zero();expired=true;}}
+  if expired{self.link.publish(self.epoch,&self.values)?;}
+  Ok(())
+ }
+ fn commit(&mut self,peer:u64,changes:&BTreeMap<usize,Value>)->Mb<()>{
+  let mut staged=self.values.clone();
+  for (&i,v) in changes{if self.owners[i].is_some_and(|(id,_)|id!=peer){return Err(6);}staged[i]=v.clone();}
+  if !changes.is_empty(){
+   if !self.link.publish(self.epoch,&staged).map_err(|_|4u8)?{return Err(6);}
+   self.values=staged;let now=Instant::now();for &i in changes.keys(){self.owners[i]=Some((peer,now));}
   }Ok(())
+ }
+ fn session(&mut self,peer:u64)->Mb<&mut Session>{
+  if !self.sessions.contains_key(&peer)&&self.sessions.len()>=32{return Err(6);}
+  Ok(self.sessions.entry(peer).or_insert_with(||Session{ack:0,stage:BTreeMap::new(),latch:None,at:Instant::now()}))
  }
  fn execute(&mut self,peer:u64,p:&[u8])->Mb<Vec<u8>>{
   self.maintain().map_err(|_|4u8)?;
@@ -45,8 +60,16 @@ impl Slave{
    let size=if area.bits(){usize::from(count).div_ceil(8)}else{usize::from(count)*2};
    let mut reply=vec![f,size as u8];reply.resize(size+2,0);
    for j in 0..count{
+    if area==Area::Holding{if let Some(h)=self.handshake{
+     let location=addr+j;
+     if location==h.request||location==h.ack||h.ready==Some(location){
+      let val=if h.ready==Some(location){1}else{self.sessions.get(&peer).map_or(0,|s|s.ack)};
+      let i=2+usize::from(j)*2;reply[i..i+2].copy_from_slice(&val.to_be_bytes());continue;
+     }
+    }}
     let r=self.regions.get(&(area,addr+j)).ok_or(2u8)?;
-    let (m,v)=if r.input{(self.inputs[r.index],&self.values[r.index])}else{(self.outputs[r.index],image.values.get(r.index).ok_or(4u8)?)};
+    let latched=self.sessions.get(&peer).and_then(|s|s.latch.as_ref());
+    let (m,v)=if r.input{(self.inputs[r.index],&self.values[r.index])}else{(self.outputs[r.index],if image.enabled{latched.unwrap_or(&image.values).get(r.index).ok_or(4u8)?}else{image.values.get(r.index).ok_or(4u8)?})};
     let bytes=encode(m,v).map_err(|_|4u8)?;
     if area.bits(){if bytes[1]!=0{reply[2+usize::from(j)/8]|=1<<(j%8);}}
     else{let i=2+usize::from(j)*2;reply[i..i+2].copy_from_slice(&bytes[r.offset*2..r.offset*2+2]);}
@@ -63,8 +86,18 @@ impl Slave{
   };
   if u32::from(addr)+u32::from(count)>65536{return Err(2);}
   if f==5&&!matches!(word(p,3),0|0xff00){return Err(3);}
-  if self.owner.is_some_and(|(id,_)|id!=peer){return Err(6);}
-  let mut staged=self.values.clone();let mut j=0;
+  if let Some(h)=self.handshake{if area==Area::Holding&&addr==h.request&&count==1{
+   let seq=if f==6{word(p,3)}else{word(p,6)};if seq==0{return Err(3);}
+   let (ack,changes)={let session=self.session(peer)?;(session.ack,session.stage.clone())};
+   if seq==ack{return Ok(p[..5].to_vec());}
+   let expected=if ack==65535{1}else{ack+1};
+   if seq!=expected||changes.is_empty()&&!self.inputs.is_empty(){return Err(3);}
+   let image=self.link.output().map_err(|_|4u8)?;
+   self.commit(peer,&changes)?;
+   let session=self.session(peer)?;session.ack=seq;session.stage.clear();session.latch=Some(image.values);session.at=Instant::now();
+   return Ok(p[..5].to_vec());
+  }}
+  let mut changes=BTreeMap::new();let mut j=0;
   while j<count{
    let r=self.regions.get(&(area,addr+j)).ok_or(2u8)?;
    if !r.input{return Err(2);}
@@ -73,10 +106,10 @@ impl Slave{
    let v=if f==5{Value::Bool(word(p,3)!=0)}
     else if f==15{Value::Bool(p[6+usize::from(j)/8]&(1<<(j%8))!=0)}
     else{let start=if f==6{3}else{6+usize::from(j)*2};decode(m,&p[start..start+usize::from(width)*2]).map_err(|_|3u8)?};
-   staged[r.index]=v;j+=width;
+   if self.owners[r.index].is_some_and(|(id,_)|id!=peer){return Err(6);}
+   changes.insert(r.index,v);j+=width;
   }
-  if !self.link.publish(self.epoch,&staged).map_err(|_|4u8)?{return Err(6);}
-  self.values=staged;self.owner=Some((peer,Instant::now()));Ok(p[..5].to_vec())
+  if self.handshake.is_some(){let session=self.session(peer)?;session.stage.extend(changes);session.at=Instant::now();}else{self.commit(peer,&changes)?;}Ok(p[..5].to_vec())
  }
  pub fn pdu(&mut self,peer:u64,p:&[u8])->Vec<u8>{
   match self.execute(peer,p){Ok(v)=>v,Err(e)=>vec![p.first().copied().unwrap_or(0)|128,e]}

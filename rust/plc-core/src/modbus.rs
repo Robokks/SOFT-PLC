@@ -66,19 +66,25 @@ pub(crate) fn encode(m:Mapping,v:&Value)->Result<Vec<u8>>{
  if m.low_word_first&&b.len()==4{b.rotate_left(2);}Ok(b)
 }
 pub(crate) fn decode(m:Mapping,b:&[u8])->Result<Value>{let mut a=[0;4];a[..b.len()].copy_from_slice(b);if m.low_word_first&&b.len()==4{a.rotate_left(2);}Ok(match m.format{Format::Bool=>match u16::from_be_bytes([a[0],a[1]]){0=>Value::Bool(false),1=>Value::Bool(true),_=>return Err("invalid BOOL register".into())},Format::U16=>Value::DInt(i32::from(u16::from_be_bytes([a[0],a[1]]))),Format::I16=>Value::Int(i16::from_be_bytes([a[0],a[1]])),Format::I32=>Value::DInt(i32::from_be_bytes(a)),Format::F32=>{let n=f32::from_be_bytes(a);if !n.is_finite(){return Err("nonfinite Modbus REAL".into());}Value::Real(n)}})}
-pub struct Device{unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,rg:Vec<Group>,wg:Vec<Group>,link:WorkerLink,period:Duration,timeout:Duration,next:Instant,armed:Option<u64>}
+#[derive(Clone,Copy,Debug)]
+pub struct Handshake{pub request:u16,pub ack:u16,pub ready:Option<u16>}
+impl Handshake{pub(crate) fn validate(self,maps:impl Iterator<Item=Mapping>)->Result<()>{let mut regs=vec![self.request,self.ack];if let Some(r)=self.ready{regs.push(r);}let unique:std::collections::HashSet<_>=regs.iter().copied().collect();if unique.len()!=regs.len()||maps.filter(|m|m.area==Area::Holding).any(|m|regs.iter().any(|r|u32::from(*r)>=u32::from(m.address)&&u32::from(*r)<u32::from(m.address)+u32::from(m.point().words))){return Err("overlapping handshake registers".into());}Ok(())}}
+fn read_word(t:&mut impl Transport,unit:u8,address:u16,d:Instant)->Result<u16>{let mut p=vec![3];p.extend(address.to_be_bytes());p.extend([0,1]);let r=t.request(unit,&p,d)?;if r.len()!=4||r[..2]!=[3,2]{return Err("invalid handshake register reply".into());}Ok(u16::from_be_bytes([r[2],r[3]]))}
+pub struct Device{unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,rg:Vec<Group>,wg:Vec<Group>,link:WorkerLink,period:Duration,timeout:Duration,next:Instant,armed:Option<u64>,handshake:Option<Handshake>,max_retry:u8}
 impl Device{
  pub fn new(unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,link:WorkerLink,period:Duration,timeout:Duration)->Result<Self>{
   if !(1..=247).contains(&unit)||period<Duration::from_millis(5)||period>Duration::from_secs(60)||timeout<Duration::from_millis(10)||timeout>Duration::from_secs(5){return Err("invalid Modbus device configuration".into());}
   if reads.iter().chain(&writes).any(|m|m.area.bits()&&!matches!(m.format,Format::Bool)){return Err("bit mapping requires BOOL".into());}
   let rg=groups(&reads.iter().map(|m|m.point()).collect::<Vec<_>>(),false)?;let wg=groups(&writes.iter().map(|m|m.point()).collect::<Vec<_>>(),true)?;
-  Ok(Self{unit,reads,writes,rg,wg,link,period,timeout,next:Instant::now(),armed:None})
+  Ok(Self{unit,reads,writes,rg,wg,link,period,timeout,next:Instant::now(),armed:None,handshake:None,max_retry:0})
  }
+ pub fn with_handshake(mut self,h:Handshake,max_retry:u8)->Result<Self>{h.validate(self.reads.iter().chain(&self.writes).copied())?;if max_retry>5{return Err("retry limit exceeds five".into());}self.handshake=Some(h);self.max_retry=max_retry;Ok(self)}
  pub fn poll(&mut self,t:&mut impl Transport)->Result<()>{
   let image=self.link.output()?;let epoch=image.epoch;let enabled=image.enabled&&self.armed==Some(epoch);
   let result=(||{
    if image.values.len()!=self.writes.len(){return Err("output map length mismatch".into());}
    let deadline=Instant::now()+self.timeout;
+   let seq=if let Some(h)=self.handshake{let ack=read_word(t,self.unit,h.ack,deadline)?;Some(if ack==65535{1}else{ack+1})}else{None};
    // Validate every output before writing any register.
    let encoded=self.writes.iter().zip(&image.values).map(|(&m,v)|encode(m,&if enabled{v.clone()}else{v.zero()})).collect::<Result<Vec<_>>>()?;
    for g in &self.wg{
@@ -90,6 +96,25 @@ impl Device{
       for (bit,&i) in g.points.iter().enumerate(){if encoded[i][1]!=0{p[6+bit/8]|=1<<(bit%8);}}
     }else{p.extend(g.count.to_be_bytes());p.push((g.count*2)as u8);for &i in &g.points{p.extend(&encoded[i]);}}
     let reply=t.request(self.unit,&p,deadline)?;if reply!=p[..5]{return Err("Modbus write acknowledgement mismatch".into());}
+   }
+   if let (Some(h),Some(seq))=(self.handshake,seq){
+    let mut p=vec![6];p.extend(h.request.to_be_bytes());p.extend(seq.to_be_bytes());
+    let mut last="handshake timeout".to_owned();let mut acked=false;
+    for attempt in 0..=self.max_retry{
+     let d=if attempt==0{deadline}else{Instant::now()+self.timeout};
+     if self.link.epoch()!=epoch{return Err("I/O generation changed".into());}
+     match t.request(self.unit,&p,d){
+      Ok(r) if r==p=>{},Ok(_)=>{last="invalid request acknowledgement".into();continue;},
+      Err(e)=>{last=e;if last.starts_with("Modbus exception "){return Err(last);}continue;}
+     }
+     loop{
+      let check=(||->Result<bool>{let ack=read_word(t,self.unit,h.ack,d)?;let ready=if let Some(reg)=h.ready{read_word(t,self.unit,reg,d)?==1}else{true};Ok(ack==seq&&ready)})();
+      match check{Ok(true)=>{acked=true;break;},Ok(false)=>{},Err(e)=>{last=e;break;}}
+      let Ok(wait)=left(d)else{break;};thread::sleep(wait.min(Duration::from_millis(5)));
+     }
+     if acked{break;}
+    }
+    if !acked{return Err(last);}
    }
    let mut values=vec![Value::Int(0);self.reads.len()];
    for g in &self.rg{

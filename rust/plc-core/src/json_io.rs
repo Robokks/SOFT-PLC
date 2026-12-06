@@ -71,19 +71,19 @@ impl<T:Transport> Client<T>{
  pub fn spawn(mut self)->Worker where T:'static{Worker::start(move|stop|{while !stop.load(Ordering::Acquire){let start=Instant::now();let ok=self.poll().is_ok();let delay=if ok{self.period}else{self.period.max(Duration::from_millis(200))};while !stop.load(Ordering::Acquire)&&start.elapsed()<delay{thread::sleep(Duration::from_millis(2));}}})}
 }
 struct Peer{seq:u64,request:J,reply:J,epoch:u64,expires:Instant}
-pub struct Server{link:WorkerLink,inputs:Vec<String>,outputs:Vec<String>,values:Vec<Value>,peers:BTreeMap<String,Peer>,retired:VecDeque<String>,owner:Option<String>,epoch:u64,lease:Duration,max:usize}
+pub struct Server{link:WorkerLink,inputs:Vec<String>,outputs:Vec<String>,values:Vec<Value>,peers:BTreeMap<String,Peer>,retired:VecDeque<String>,owners:Vec<Option<(String,Instant)>>,epoch:u64,lease:Duration,max:usize}
 impl Server{
  pub fn new(link:WorkerLink,inputs:Vec<String>,outputs:Vec<String>,lease:Duration,max:usize)->Result<Self>{
   let (it,ot)=link.types()?;names(&inputs,it.len())?;names(&outputs,ot.len())?;
   if !(1..=32).contains(&max)||lease<Duration::from_millis(10)||lease>Duration::from_secs(180){return Err("invalid server lease/client limit".into());}
-  let epoch=link.epoch();Ok(Self{link,inputs,outputs,values:it,peers:BTreeMap::new(),retired:VecDeque::new(),owner:None,epoch,lease,max})
+  let epoch=link.epoch();Ok(Self{link,inputs,outputs,owners:vec![None;it.len()],values:it,peers:BTreeMap::new(),retired:VecDeque::new(),epoch,lease,max})
  }
  pub fn maintain(&mut self){
-  let epoch=self.link.epoch();if epoch!=self.epoch{self.epoch=epoch;self.owner=None;for v in &mut self.values{*v=v.zero();}}
+  let epoch=self.link.epoch();if epoch!=self.epoch{self.epoch=epoch;self.owners.fill(None);for v in &mut self.values{*v=v.zero();}}
   let now=Instant::now();let expired:Vec<_>=self.peers.iter().filter(|(_,p)|p.expires<=now).map(|(k,_)|k.clone()).collect();
   for k in expired{self.peers.remove(&k);self.retired.push_back(k.clone());if self.retired.len()>128{self.retired.pop_front();}
-   if self.owner.as_ref()==Some(&k){self.owner=None;for v in &mut self.values{*v=v.zero();}let _=self.link.failed(self.epoch);}
   }
+  let mut changed=false;for (i,owner) in self.owners.iter_mut().enumerate(){if owner.as_ref().is_some_and(|(_,until)|*until<=now){*owner=None;self.values[i]=self.values[i].zero();changed=true;}}if changed{let _=self.link.publish(self.epoch,&self.values);}
  }
  pub fn exchange(&mut self,v:J,limit:usize)->Result<J>{
   self.maintain();let id=v["session"].as_str().ok_or("missing session")?.to_owned();
@@ -96,15 +96,14 @@ impl Server{
    if p.seq.checked_add(1)!=Some(seq){return Err("out-of-order sequence".into());}
   }else if seq!=1||enable||self.peers.len()>=self.max{return Err("new session requires disabled sequence 1 or capacity exceeded".into());}
   let map=v["outputs"].as_object().ok_or("missing output map")?;if map.len()>128{return Err("too many channels".into());}
-  let mut staged=self.values.clone();
+  let mut staged=self.values.clone();let mut touched=Vec::new();
   if !map.is_empty(){
-   if self.owner.as_ref().is_some_and(|x|x!=&id){return Err("input image owned by another session".into());}
-   for (n,j) in map{let i=self.inputs.iter().position(|x|x==n).ok_or("unknown writable channel")?;let x=decode(j,&self.values[i])?;staged[i]=if enable{x}else{x.zero()};}
+   for (n,j) in map{let i=self.inputs.iter().position(|x|x==n).ok_or("unknown writable channel")?;if self.owners[i].as_ref().is_some_and(|(x,_)|x!=&id){return Err("input tag owned by another session".into());}let x=decode(j,&self.values[i])?;staged[i]=if enable{x}else{x.zero()};touched.push(i);}
   }
   let image=self.link.output()?;if image.epoch!=self.epoch{return Err("CPU generation changed".into());}
   let reply=json!({"version":1,"session":id,"ack":seq,"ready":true,"outputs_enabled":image.enabled,"inputs":pack(&self.outputs,&image.values)?});
   bytes(&reply,limit)?; // validate response before committing inputs
-  if !map.is_empty(){if !self.link.publish(self.epoch,&staged)?{return Err("stale I/O generation".into());}self.values=staged;self.owner=Some(id.clone());}
+  if !map.is_empty(){if !self.link.publish(self.epoch,&staged)?{return Err("stale I/O generation".into());}self.values=staged;let until=Instant::now()+self.lease.min(Duration::from_millis(lease));for i in touched{self.owners[i]=Some((id.clone(),until));}}
   self.peers.insert(id,Peer{seq,request:v,reply:reply.clone(),epoch:self.epoch,expires:Instant::now()+self.lease.min(Duration::from_millis(lease))});Ok(reply)
  }
 }
