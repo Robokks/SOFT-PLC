@@ -66,10 +66,14 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install independent OPC UA test client
-        run: python -m pip install asyncua==1.1.8
+        run: python -m pip install asyncua==1.1.8 psutil==7.0.0
       - name: Linux OPC UA and HTTP HMI smoke
         if: runner.os == 'Linux'
         run: python tests/supervisory_smoke.py target/release/softplc-runtime rust/plc-host/examples/motor.softplc.json
+      - name: Linux production supervisory endurance (60+ seconds)
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        run: python tests/supervisory_endurance.py target/release/softplc-runtime rust/plc-host/examples/motor.softplc.json supervisory-endurance.json
       - name: Linux release C ABI smoke
         if: runner.os == 'Linux'
         run: python tests/portable_abi.py target/release rust/plc-host/examples/motor.softplc.json
@@ -97,7 +101,18 @@ jobs:
           python tests/supervisory_smoke.py portable/softplc-runtime.exe portable/motor.softplc.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item docs/opcua-hmi.md portable/
+          Copy-Item DEPLOYMENT.md portable/
           Compress-Archive -Path portable/* -DestinationPath softplc-windows-x64.zip -Force
+      - name: Windows portable production supervisory endurance (60+ seconds)
+        if: runner.os == 'Windows'
+        timeout-minutes: 6
+        run: python tests/supervisory_endurance.py portable/softplc-runtime.exe portable/motor.softplc.json supervisory-endurance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervisory-endurance-${{ matrix.os }}
+          path: supervisory-endurance.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:

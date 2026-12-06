@@ -252,3 +252,7 @@ schema/project mismatch, failed write/fault and actual release EXE/DLL restart.
 ## Item 6 — OPC UA and industrial HMI
 
 See [OPC UA and HTML5 HMI](opcua-hmi.md) for the local runtime integration, typed mappings, safety restrictions and regression scope.
+
+## Item 7 — production deployment qualification
+
+See [DEPLOYMENT.md](../DEPLOYMENT.md). The matrix adds a 60+ second live release-runtime supervisory soak, paced 20 ms scans with retention, UA/HTTP probes, RSS bounds and restart verification. JSON evidence is uploaded for each platform. Physical target qualification and longer-duration endurance remain outstanding.
