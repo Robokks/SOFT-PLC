@@ -19,6 +19,8 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth
       - run: rustup update stable
+      - name: Check standalone core feature resolution
+        run: cargo +stable check -p softplc-core --lib
       - run: cargo +stable test --workspace
       - run: cargo +stable build --workspace --release
       - name: Release scan timing benchmark

@@ -41,7 +41,7 @@ pub(crate) fn bytes(v:&J,limit:usize)->Result<Vec<u8>>{let b=serde_json::to_vec(
 fn encode(v:&Value)->Result<J>{Ok(match v{Value::Bool(x)=>json!(x),Value::Byte(x)=>json!(x),Value::SInt(x)=>json!(x),Value::LInt(x)=>json!(x),Value::ULInt(x)=>json!(x),Value::String(x) if x.len()<=254&&!x.contains('\0')=>json!(x),Value::Int(x)=>json!(x),Value::DInt(x)=>json!(x),Value::Time(x)=>json!(x),Value::Real(x) if x.is_finite()=>json!(x),Value::LReal(x) if x.is_finite()=>json!(x),_=>return Err("unsupported I/O scalar".into())})}
 fn decode(j:&J,ty:&Value)->Result<Value>{
  let n=||j.as_i64().ok_or("expected integer".to_string());let f=||j.as_f64().filter(|n|n.is_finite()).ok_or("expected finite number".to_string());
- Ok(match ty{Value::Bool(_)=>Value::Bool(j.as_bool().ok_or("expected BOOL")?),Value::Byte(_)=>Value::Byte(u8::try_from(n()?).map_err(|_|"BYTE range")?),Value::SInt(_)=>Value::SInt(i8::try_from(n()?).map_err(|_|"SINT range")?),Value::LInt(_)=>Value::LInt(n()?),Value::ULInt(_)=>Value::ULInt(j.as_u64().ok_or("ULINT range")?),Value::String(_)=>Value::String(j.as_str().filter(|s|s.len()<=254&&!s.contains('\0')).ok_or("STRING range")?.into()),Value::Int(_)=>Value::Int(i16::try_from(n()?).map_err(|_|"INT range")?),Value::DInt(_)=>Value::DInt(i32::try_from(n()?).map_err(|_|"DINT range")?),Value::Time(_)=>Value::Time(n()?),Value::Real(_)=>{let x=f()? as f32;if !x.is_finite(){return Err("REAL range".into());}Value::Real(x)},Value::LReal(_)=>Value::LReal(f()?),_=>return Err("unsupported I/O type".into())})
+ Ok(match ty{Value::Bool(_)=>Value::Bool(j.as_bool().ok_or("expected BOOL")?),Value::Byte(_)=>Value::Byte(u8::try_from(n()?).map_err(|_|"BYTE range")?),Value::SInt(_)=>Value::SInt(i8::try_from(n()?).map_err(|_|"SINT range")?),Value::LInt(_)=>Value::LInt(n()?),Value::ULInt(_)=>Value::ULInt(j.as_u64().ok_or("ULINT range")?),Value::String(_)=>Value::String(j.as_str().filter(|s|s.len()<=254&&!s.contains('\0')).ok_or("STRING range")?.into()),Value::Int(_)=>Value::Int(i16::try_from(n()?).map_err(|_|"INT range")?),Value::DInt(_)=>Value::DInt(i32::try_from(n()?).map_err(|_|"DINT range")?),Value::Time(_)=>Value::Time(n()?),Value::Real(_)=>{let x=f()? as f32;if !x.is_finite(){return Err("REAL range".into());}Value::Real(x)},Value::LReal(_)=>Value::LReal(f()?)})
 }
 fn names(n:&[String],len:usize)->Result<()>{
  let mut set=HashSet::new();if n.len()!=len||n.len()>128||n.iter().any(|s|s.is_empty()||s.len()>64||!set.insert(s)){return Err("invalid channel mapping".into());}Ok(())
@@ -177,4 +177,34 @@ mod strict_tests{
   let depth=format!("{{\"x\":{}0{}}}","[".repeat(256),"]".repeat(256));assert!(parse(depth.as_bytes()).is_err());
   assert_eq!(parse(br#"{"x":[true,null,-1,18446744073709551615,1.5]}"#).unwrap()["x"][3].as_u64(),Some(u64::MAX));
  }
+}
+
+#[cfg(test)]
+mod scalar_codec_tests {
+    use super::*;
+    #[test]
+    fn all_scalar_variants_roundtrip() {
+        for v in [
+            Value::Bool(true), Value::Byte(u8::MAX), Value::SInt(i8::MIN),
+            Value::Int(i16::MIN), Value::DInt(i32::MAX), Value::LInt(i64::MIN),
+            Value::ULInt(u64::MAX), Value::Real(1.25), Value::LReal(-2.5),
+            Value::Time(1234), Value::String("motor \u{03a9}".into()),
+        ] {
+            let encoded = encode(&v).unwrap();
+            assert_eq!(decode(&encoded, &v.zero()).unwrap(), v);
+        }
+    }
+    #[test]
+    fn scalar_codec_preserves_validation() {
+        assert!(decode(&json!(256), &Value::Byte(0)).is_err());
+        assert!(decode(&json!(128), &Value::SInt(0)).is_err());
+        assert!(decode(&json!(-1), &Value::ULInt(0)).is_err());
+        assert!(decode(&json!(1e100), &Value::Real(0.0)).is_err());
+        assert!(decode(&json!("x".repeat(255)), &Value::String(String::new())).is_err());
+        assert!(decode(&json!("a\0b"), &Value::String(String::new())).is_err());
+        assert!(decode(&json!(1), &Value::Bool(false)).is_err());
+        assert!(encode(&Value::Real(f32::INFINITY)).is_err());
+        assert!(encode(&Value::LReal(f64::NAN)).is_err());
+        assert!(encode(&Value::String("a\0b".into())).is_err());
+    }
 }
