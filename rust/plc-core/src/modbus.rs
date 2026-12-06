@@ -1,0 +1,110 @@
+//! Native grouped Modbus register transactions. No gaps are written or read.
+use crate::{memory::Result,exchange::WorkerLink,memory::Value};
+use std::{io::{Read,Write},net::{SocketAddr,TcpStream},time::{Duration,Instant},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle}};
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Area{Holding,Input}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Point{pub area:Area,pub address:u16,pub words:u16}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Group{pub area:Area,pub address:u16,pub count:u16,pub points:Vec<usize>}
+pub fn groups(points:&[Point],write:bool)->Result<Vec<Group>>{
+ if points.len()>128{return Err("too many Modbus points".into());}
+ let max=if write{123}else{125};let mut order:Vec<_>=(0..points.len()).collect();
+ order.sort_by_key(|&i|(points[i].area,points[i].address));
+ let mut out:Vec<Group>=Vec::new();let mut previous:Option<(Area,u32)>=None;
+ for i in order{let p=points[i];let end=u32::from(p.address)+u32::from(p.words);
+  if p.words==0||p.words>max||end>65536||write&&p.area!=Area::Holding{return Err("invalid Modbus point".into());}
+  if previous.is_some_and(|(a,e)|a==p.area&&u32::from(p.address)<e){return Err("overlapping Modbus points".into());}
+  previous=Some((p.area,end));
+  if let Some(g)=out.last_mut(){if g.area==p.area&&u32::from(g.address)+u32::from(g.count)==u32::from(p.address)&&g.count+p.words<=max{g.count+=p.words;g.points.push(i);continue;}}
+  out.push(Group{area:p.area,address:p.address,count:p.words,points:vec![i]});
+ }Ok(out)
+}
+pub trait Transport{fn request(&mut self,unit:u8,pdu:&[u8],deadline:Instant)->Result<Vec<u8>>;}
+fn left(deadline:Instant)->Result<Duration>{let d=deadline.saturating_duration_since(Instant::now());if d.is_zero(){Err("Modbus deadline exceeded".into())}else{Ok(d)}}
+pub struct Tcp{address:SocketAddr,stream:Option<TcpStream>,tx:u16}
+impl Tcp{pub fn new(address:SocketAddr)->Self{Self{address,stream:None,tx:0}}}
+fn exact(s:&mut TcpStream,mut data:&mut [u8],deadline:Instant)->Result<()>{while !data.is_empty(){s.set_read_timeout(Some(left(deadline)?)).map_err(|e|e.to_string())?;let n=s.read(data).map_err(|e|e.to_string())?;if n==0{return Err("Modbus TCP EOF".into());}data=&mut data[n..];}Ok(())}
+impl Transport for Tcp{
+ fn request(&mut self,unit:u8,pdu:&[u8],deadline:Instant)->Result<Vec<u8>>{
+  if !(1..=247).contains(&unit)||pdu.is_empty()||pdu.len()>253{return Err("invalid Modbus request".into());}
+  let result=(||{if self.stream.is_none(){self.stream=Some(TcpStream::connect_timeout(&self.address,left(deadline)?).map_err(|e|e.to_string())?);}
+   let s=self.stream.as_mut().ok_or("no Modbus socket")?;self.tx=self.tx.wrapping_add(1);
+   let mut frame=Vec::with_capacity(pdu.len()+7);frame.extend(self.tx.to_be_bytes());frame.extend([0,0]);frame.extend(((pdu.len()+1)as u16).to_be_bytes());frame.push(unit);frame.extend(pdu);
+   let mut sent=0;while sent<frame.len(){s.set_write_timeout(Some(left(deadline)?)).map_err(|e|e.to_string())?;let n=s.write(&frame[sent..]).map_err(|e|e.to_string())?;if n==0{return Err("Modbus TCP write EOF".into());}sent+=n;}
+   let mut h=[0;7];exact(s,&mut h,deadline)?;let len=u16::from_be_bytes([h[4],h[5]])as usize;
+   if h[..2]!=self.tx.to_be_bytes()||h[2..4]!=[0,0]||h[6]!=unit||!(2..=254).contains(&len){return Err("invalid Modbus TCP header".into());}
+   let mut reply=vec![0;len-1];exact(s,&mut reply,deadline)?;check_reply(pdu,&reply)?;Ok(reply)
+  })();if result.is_err(){self.stream=None;}result
+ }
+}
+fn check_reply(pdu:&[u8],reply:&[u8])->Result<()>{if reply.first()==Some(&(pdu[0]|128))&&reply.len()==2{return Err(format!("Modbus exception {}",reply[1]));}if reply.first()!=pdu.first(){return Err("Modbus function mismatch".into());}Ok(())}
+pub fn crc16(data:&[u8])->u16{let mut crc=0xffff;for b in data{crc^=u16::from(*b);for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xa001}else{crc>>1};}}crc}
+/// Serial adapter must implement bounded write/read of one complete RTU response.
+/// A single Rtu owns one adapter and serializes all unit transactions.
+pub trait RtuWire{fn exchange(&mut self,request:&[u8],deadline:Instant)->Result<Vec<u8>>;}
+pub struct Rtu<W>{wire:W,gap:Duration,last:Option<Instant>}
+impl<W:RtuWire> Rtu<W>{pub fn new(wire:W,baud:u32,bits:u8)->Result<Self>{if !(1200..=1_000_000).contains(&baud)||!(10..=12).contains(&bits){return Err("invalid RTU line timing".into());}Ok(Self{wire,gap:if baud>19200{Duration::from_micros(1750)}else{Duration::from_secs_f64(3.5*f64::from(bits)/f64::from(baud))},last:None})}}
+impl<W:RtuWire> Transport for Rtu<W>{fn request(&mut self,unit:u8,pdu:&[u8],deadline:Instant)->Result<Vec<u8>>{
+ if !(1..=247).contains(&unit)||pdu.is_empty()||pdu.len()>253{return Err("invalid RTU request".into());}
+ if let Some(t)=self.last{let wait=self.gap.saturating_sub(t.elapsed());if wait>=left(deadline)?{return Err("RTU gap exceeds deadline".into());}thread::sleep(wait);}
+ let mut req=vec![unit];req.extend(pdu);req.extend(crc16(&req).to_le_bytes());
+ let reply=self.wire.exchange(&req,deadline);self.last=Some(Instant::now());let reply=reply?;
+ if !(4..=256).contains(&reply.len())||reply[0]!=unit{return Err("invalid RTU frame/unit".into());}
+ let n=reply.len();if crc16(&reply[..n-2])!=u16::from_le_bytes([reply[n-2],reply[n-1]]){return Err("RTU CRC mismatch".into());}
+ let body=reply[1..n-2].to_vec();check_reply(pdu,&body)?;Ok(body)
+}}
+#[derive(Clone,Copy,Debug)]
+pub enum Format{U16,I16,I32,F32}
+impl Format{fn words(self)->u16{match self{Self::U16|Self::I16=>1,_=>2}}}
+#[derive(Clone,Copy,Debug)]
+pub struct Mapping{pub area:Area,pub address:u16,pub format:Format,pub low_word_first:bool}
+impl Mapping{fn point(self)->Point{Point{area:self.area,address:self.address,words:self.format.words()}}}
+fn encode(m:Mapping,v:&Value)->Result<Vec<u8>>{
+ let mut b=match (m.format,v){(Format::U16,Value::DInt(n))=>u16::try_from(*n).map_err(|_|"U16 range")?.to_be_bytes().to_vec(),(Format::I16,Value::Int(n))=>n.to_be_bytes().to_vec(),(Format::I32,Value::DInt(n))=>n.to_be_bytes().to_vec(),(Format::F32,Value::Real(n)) if n.is_finite()=>n.to_be_bytes().to_vec(),_=>return Err("Modbus output type mismatch".into())};
+ if m.low_word_first&&b.len()==4{b.rotate_left(2);}Ok(b)
+}
+fn decode(m:Mapping,b:&[u8])->Result<Value>{let mut a=[0;4];a[..b.len()].copy_from_slice(b);if m.low_word_first&&b.len()==4{a.rotate_left(2);}Ok(match m.format{Format::U16=>Value::DInt(i32::from(u16::from_be_bytes([a[0],a[1]]))),Format::I16=>Value::Int(i16::from_be_bytes([a[0],a[1]])),Format::I32=>Value::DInt(i32::from_be_bytes(a)),Format::F32=>{let n=f32::from_be_bytes(a);if !n.is_finite(){return Err("nonfinite Modbus REAL".into());}Value::Real(n)}})}
+pub struct Device{unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,rg:Vec<Group>,wg:Vec<Group>,link:WorkerLink,period:Duration,timeout:Duration,next:Instant,armed:Option<u64>}
+impl Device{
+ pub fn new(unit:u8,reads:Vec<Mapping>,writes:Vec<Mapping>,link:WorkerLink,period:Duration,timeout:Duration)->Result<Self>{
+  if !(1..=247).contains(&unit)||period<Duration::from_millis(5)||period>Duration::from_secs(60)||timeout<Duration::from_millis(10)||timeout>Duration::from_secs(5){return Err("invalid Modbus device configuration".into());}
+  let rg=groups(&reads.iter().map(|m|m.point()).collect::<Vec<_>>(),false)?;let wg=groups(&writes.iter().map(|m|m.point()).collect::<Vec<_>>(),true)?;
+  Ok(Self{unit,reads,writes,rg,wg,link,period,timeout,next:Instant::now(),armed:None})
+ }
+ pub fn poll(&mut self,t:&mut impl Transport)->Result<()>{
+  let image=self.link.output()?;let epoch=image.epoch;let enabled=image.enabled&&self.armed==Some(epoch);
+  let result=(||{
+   if image.values.len()!=self.writes.len(){return Err("output map length mismatch".into());}
+   let deadline=Instant::now()+self.timeout;
+   // Validate every output before writing any register.
+   let encoded=self.writes.iter().zip(&image.values).map(|(&m,v)|encode(m,&if enabled{v.clone()}else{v.zero()})).collect::<Result<Vec<_>>>()?;
+   for g in &self.wg{
+    if self.link.epoch()!=epoch{return Err("I/O generation changed".into());}
+    let mut p=vec![16];p.extend(g.address.to_be_bytes());p.extend(g.count.to_be_bytes());p.push((g.count*2)as u8);
+    for &i in &g.points{p.extend(&encoded[i]);}
+    let reply=t.request(self.unit,&p,deadline)?;if reply!=p[..5]{return Err("Modbus write acknowledgement mismatch".into());}
+   }
+   let mut values=vec![Value::Int(0);self.reads.len()];
+   for g in &self.rg{
+    let mut p=vec![if g.area==Area::Holding{3}else{4}];p.extend(g.address.to_be_bytes());p.extend(g.count.to_be_bytes());
+    let reply=t.request(self.unit,&p,deadline)?;if reply.len()!=2+usize::from(g.count)*2||reply[0]!=p[0]||reply[1]!= (g.count*2)as u8{return Err("Modbus read byte count mismatch".into());}
+    for &i in &g.points{let m=self.reads[i];let start=2+usize::from(m.address-g.address)*2;values[i]=decode(m,&reply[start..start+usize::from(m.format.words())*2])?;}
+   }
+   if !self.link.publish(epoch,&values)?{return Err("stale Modbus reply".into());}Ok(())
+  })();
+  if result.is_ok(){self.armed=Some(epoch);}else{self.armed=None;let _=self.link.failed(epoch);}result
+ }
+}
+/// Round-robin bounded device list sharing one physical transport. No scan-thread I/O.
+pub struct Bus<T>{transport:T,devices:Vec<Device>,cursor:usize}
+impl<T:Transport> Bus<T>{
+ pub fn new(transport:T,devices:Vec<Device>)->Result<Self>{if devices.is_empty()||devices.len()>32{return Err("invalid Modbus bus size".into());}let mut ids=std::collections::HashSet::new();if devices.iter().any(|d|!ids.insert(d.unit)){return Err("duplicate Modbus unit".into());}Ok(Self{transport,devices,cursor:0})}
+ pub fn poll_due(&mut self)->Option<Result<()>>{
+  let now=Instant::now();for _ in 0..self.devices.len(){let i=self.cursor;self.cursor=(i+1)%self.devices.len();let d=&mut self.devices[i];if now<d.next{continue;}d.next=now+d.period;return Some(d.poll(&mut self.transport));}None
+ }
+ pub fn spawn(mut self)->Worker where T:Send+'static{let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();let handle=thread::spawn(move||{while !flag.load(Ordering::Acquire){if self.poll_due().is_none(){thread::sleep(Duration::from_millis(1));}}});Worker{stop,handle:Some(handle)}}
+}
+pub struct Worker{stop:Arc<AtomicBool>,handle:Option<JoinHandle<()>>}
+impl Worker{pub fn stop(mut self){self.stop.store(true,Ordering::Release);if let Some(h)=self.handle.take(){let _=h.join();}}}
+impl Drop for Worker{fn drop(&mut self){self.stop.store(true,Ordering::Release);if let Some(h)=self.handle.take(){let _=h.join();}}}
