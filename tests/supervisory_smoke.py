@@ -28,6 +28,29 @@ def value_only(variant):
     assert ua.ua_binary.struct_to_binary(data)[0] == 0x01
     return data
 
+async def expect_value(node, name, expected, timeout=5.0):
+    # A successful UA write acknowledges application to PLC input memory,
+    # not publication of the next completed-scan snapshot. Wait for that
+    # snapshot instead of assuming an immediate read-after-write guarantee.
+    deadline = time.monotonic() + timeout
+    first = await node.read_value()
+    actual = first
+    while True:
+        if type(actual) is type(expected) and actual == expected:
+            if first != expected or type(first) is not type(expected):
+                print(f"Tag={name!r}: initial={first!r} "
+                      f"({type(first).__name__}), published={actual!r} "
+                      f"({type(actual).__name__})", flush=True)
+            return actual
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Tag={name!r}, expected={expected!r} "
+                f"({type(expected).__name__}), first={first!r} "
+                f"({type(first).__name__}), actual={actual!r} "
+                f"({type(actual).__name__})")
+        await asyncio.sleep(0.02)
+        actual = await node.read_value()
+
 async def test():
     port,hmi=ports()
     with tempfile.TemporaryDirectory() as tmp:
@@ -68,12 +91,21 @@ async def test():
                         await asyncio.sleep(.02)
                     for name,kind,typ,value in kinds:
                         assert await node(name).read_data_type_as_variant_type()==typ
-                        assert await node(name).read_value()==value,(name,value)
+                        await expect_value(node(name), name, value)
                     for name,val in [("Motor",ua.Variant(False,ua.VariantType.Boolean)),("I16",ua.Variant("wrong",ua.VariantType.String)),("Text",ua.Variant("x"*255,ua.VariantType.String))]:
                         try:
                             await node(name).set_value(value_only(val))
                         except ua.UaStatusCodeError: pass
                         else: raise AssertionError("invalid write accepted: "+name)
+                    # Exercise different UTF-8 lengths, including the PLC's
+                    # 254-byte limit. Do not normalize or strip strings:
+                    # genuine corruption must still fail the smoke test.
+                    for message in ("ASCII motor", "motor Ω", "Ω"*127, "motor Ω"):
+                        await node("Text").set_value(value_only(
+                            ua.Variant(message, ua.VariantType.String)))
+                        actual = await expect_value(node("Text"), "Text", message)
+                        print(f"Text readback: {actual!r}, type={type(actual).__name__}, "
+                              f"UTF-8 bytes={len(actual.encode('utf-8'))}", flush=True)
                     data=json.loads(http(hmi,"/api/tags"))
                     tags={t["name"]:t for t in data["tags"]}
                     assert tags["Motor"]["value"] is True and tags["Motor"]["opcua_writable"] is False
