@@ -37,3 +37,29 @@ fn validation_and_cycle_time_restore(){
     let mut s=Scheduler::new(vec![Task::new(cfg(1,Kind::Main,10,1),move|m,_|{assert_eq!(m.read(dt)?,&Value::Time(10));Ok(())})]).unwrap();
     s.startup(&mut m).unwrap();s.execute(&mut m,ms(10)).unwrap();assert_eq!(m.read(dt).unwrap(),&Value::Time(99));
 }
+
+#[test]
+fn compiled_ob_reset_and_period_validation(){
+    use softplc_core::st;
+    let mut m=Memory::default();let q=m.declare("Q",Area::Output,None,Value::Bool(false)).unwrap();
+    let vm=st::compile_with_instances("T(IN := TRUE, PT := T#20ms, Q => Q);",&m,100,&[("T",st::FbKind::Ton)]).unwrap();
+    let mut s=Scheduler::new(vec![Task::compiled(cfg(1,Kind::Main,10,1),vm)]).unwrap();
+    s.startup(&mut m).unwrap();s.execute(&mut m,ms(10)).unwrap();s.execute(&mut m,ms(10)).unwrap();
+    assert_eq!(m.read(q).unwrap(),&Value::Bool(true));
+    s.reset().unwrap();s.startup(&mut m).unwrap();s.execute(&mut m,ms(10)).unwrap();
+    assert_eq!(m.read(q).unwrap(),&Value::Bool(false));
+    assert!(Runtime::new(m,s,VirtualIo,ms(20),ms(1000)).is_err());
+}
+#[test]
+fn compiled_checkpoint_services_higher_priority_and_restores_cycle_time(){
+    use softplc_core::st;
+    let mut m=Memory::default();
+    let i=m.declare("I",Area::Marker,None,Value::DInt(0)).unwrap();
+    let flag=m.declare("Flag",Area::Marker,None,Value::Bool(false)).unwrap();
+    let dt=m.declare("System.CycleTime",Area::Local,None,Value::Time(99)).unwrap();
+    let vm=st::compile("WHILE NOT Flag DO I := I + 1; END_WHILE;",&m,10_000_000).unwrap();
+    let mut s=Scheduler::new(vec![Task::compiled(cfg(1,Kind::Main,10,1),vm),Task::new(cfg(35,Kind::Cyclic,1,5),move|m,_|{assert_eq!(m.read(dt)?,&Value::Time(1));m.write(flag,Value::Bool(true))})]).unwrap();
+    s.startup(&mut m).unwrap();s.execute(&mut m,ms(1)).unwrap();
+    assert_eq!(m.read(flag).unwrap(),&Value::Bool(true));assert!(matches!(m.read(i).unwrap(),Value::DInt(n) if *n>=0));
+    assert_eq!(m.read(dt).unwrap(),&Value::Time(99));
+}

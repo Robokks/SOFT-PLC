@@ -1,5 +1,5 @@
-//! Cooperative, scan-boundary OB dispatch. No hardware preemption.
-use crate::{memory::{Memory,Result,Value},runtime::Program};
+//! Cooperative OB dispatch, with VM instruction checkpoints. No hardware preemption.
+use crate::{memory::{Memory,Result,Value},runtime::Program,vm::Vm};
 use std::{collections::HashSet,time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -11,31 +11,20 @@ pub struct TaskDiagnostics {
     pub cycles:u64,pub missed:u64,pub overruns:u64,pub last_duration:Duration,
     pub max_duration:Duration,pub max_release_jitter:Duration,
 }
-type Entry=Box<dyn FnMut(&mut Memory,Duration)->Result<()>+Send>;
+type Callback=Box<dyn FnMut(&mut Memory,Duration)->Result<()>+Send>;
+enum Entry { Callback(Callback), Compiled(Vm) }
 pub struct Task {
-    config:Config, entry:Entry, diagnostics:TaskDiagnostics,
+    config:Config, entry:Option<Entry>, diagnostics:TaskDiagnostics,
     next_us:u128,last_us:Option<u128>,
 }
 impl Task {
     pub fn new(config:Config,entry:impl FnMut(&mut Memory,Duration)->Result<()>+Send+'static)->Self {
-        Self{config,entry:Box::new(entry),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}
+        Self{config,entry:Some(Entry::Callback(Box::new(entry))),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}
     }
+    pub fn compiled(config:Config,vm:Vm)->Self{Self{config,entry:Some(Entry::Compiled(vm)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
     pub fn config(&self)->Config{self.config}
     pub fn diagnostics(&self)->&TaskDiagnostics{&self.diagnostics}
-    fn invoke(&mut self,m:&mut Memory,elapsed:Duration)->Result<()> {
-        let cycle=m.find("System.CycleTime");
-        let saved=cycle.map(|id|m.read(id).cloned()).transpose()?;
-        if let Some(id)=cycle{m.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}
-        let start=Instant::now();
-        let result=(self.entry)(m,elapsed);
-        let duration=start.elapsed();
-        let d=&mut self.diagnostics;
-        d.cycles=d.cycles.saturating_add(1);d.last_duration=duration;d.max_duration=d.max_duration.max(duration);
-        if self.config.kind!=Kind::Startup && duration>self.config.period{d.overruns=d.overruns.saturating_add(1);}
-        if let (Some(id),Some(value))=(cycle,saved){m.write(id,value)?;}
-        if duration>self.config.watchdog{return Err(format!("OB{} watchdog exceeded",self.config.ob));}
-        result.map_err(|e|format!("OB{}: {e}",self.config.ob))
-    }
+
 }
 fn duration(us:u128)->Duration {Duration::from_micros(us.min(u64::MAX as u128) as u64)}
 pub struct Scheduler {tasks:Vec<Task>,clock_us:u128,first:bool}
@@ -57,36 +46,64 @@ impl Scheduler {
         self.clock_us=0;self.first=true;
         for t in &mut self.tasks {t.last_us=None;t.next_us=if t.config.kind==Kind::Main{0}else{t.config.period.as_micros()};}
     }
-    fn dispatch(&mut self,m:&mut Memory,elapsed:Duration)->Result<()> {
-        if self.first{self.first=false;}else{self.clock_us=self.clock_us.saturating_add(elapsed.as_micros());}
-        let now=self.clock_us;
-        for t in &mut self.tasks {
-            if t.config.kind==Kind::Startup || now<t.next_us{continue;}
-            let period=t.config.period.as_micros();
-            let late=now-t.next_us;
-            let skipped=late/period;
+    fn invoke(&mut self,i:usize,m:&mut Memory,elapsed:Duration,base_us:u128,base:Instant,ancestor:Option<Instant>,preempt:bool)->Result<()>{
+        let c=self.tasks[i].config;
+        let cycle=m.find("System.CycleTime");
+        let saved=cycle.map(|id|m.read(id).cloned()).transpose()?;
+        if let Some(id)=cycle{m.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}
+        let start=Instant::now();
+        let deadline=ancestor.map_or(start+c.watchdog,|a|a.min(start+c.watchdog));
+        let mut entry=self.tasks[i].entry.take().ok_or("OB already active")?;
+        let result=match &mut entry{
+            Entry::Callback(f)=>f(m,elapsed),
+            Entry::Compiled(vm)=>vm.scan_checkpoint(m,elapsed,|m|{
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                Ok(())
+            }),
+        };
+        self.tasks[i].entry=Some(entry);
+        let d=&mut self.tasks[i].diagnostics;let took=start.elapsed();
+        d.cycles=d.cycles.saturating_add(1);d.last_duration=took;d.max_duration=d.max_duration.max(took);
+        if c.kind!=Kind::Startup&&took>c.period{d.overruns=d.overruns.saturating_add(1);}
+        if let (Some(id),Some(value))=(cycle,saved){m.write(id,value)?;}
+        if Instant::now()>=deadline{return Err(format!("OB{} watchdog exceeded",c.ob));}
+        result.map_err(|e|format!("OB{}: {e}",c.ob))
+    }
+    fn service(&mut self,m:&mut Memory,now:u128,base_us:u128,base:Instant,above:Option<u8>,ancestor:Option<Instant>)->Result<()>{
+        for i in 0..self.tasks.len(){
+            let t=&mut self.tasks[i];let c=t.config;
+            if t.entry.is_none()||c.kind==Kind::Startup||now<t.next_us||above.is_some_and(|p|c.priority<=p||c.kind!=Kind::Cyclic){continue;}
+            let period=c.period.as_micros();let late=now-t.next_us;let skipped=late/period;
             t.diagnostics.missed=t.diagnostics.missed.saturating_add(skipped.min(u64::MAX as u128) as u64);
             t.diagnostics.max_release_jitter=t.diagnostics.max_release_jitter.max(duration(late));
-            // Coalesce overdue releases; preserve fixed period phase.
             t.next_us=t.next_us.saturating_add((skipped+1).saturating_mul(period));
-            let delta=t.last_us.map_or(t.config.period,|last|duration(now-last));
+            let delta=t.last_us.map_or(c.period,|last|duration(now.saturating_sub(last)));
             t.last_us=Some(now);
-            t.invoke(m,delta)?;
+            self.invoke(i,m,delta,base_us,base,ancestor,true)?;
         }
         Ok(())
     }
+    fn dispatch(&mut self,m:&mut Memory,elapsed:Duration)->Result<()> {
+        if self.first{self.first=false;}else{self.clock_us=self.clock_us.saturating_add(elapsed.as_micros());}
+        let now=self.clock_us;
+        self.service(m,now,now,Instant::now(),None,None)
+    }
 }
 impl Program for Scheduler {
+    fn max_tick_period(&self)->Option<Duration>{self.tasks.iter().filter(|t|t.config.kind!=Kind::Startup).map(|t|t.config.period).min()}
     fn startup(&mut self,m:&mut Memory)->Result<()>{
         self.rearm();
-        for t in &mut self.tasks {if t.config.kind==Kind::Startup{t.invoke(m,Duration::ZERO)?;}}
+        for i in 0..self.tasks.len(){if self.tasks[i].config.kind==Kind::Startup{self.invoke(i,m,Duration::ZERO,0,Instant::now(),None,false)?;}}
         Ok(())
     }
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.dispatch(m,elapsed)}
     fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()> {
-        self.tasks.iter_mut().find(|t|t.config.kind==Kind::Main).ok_or("main OB absent")?.invoke(m,elapsed)
+        let i=self.tasks.iter().position(|t|t.config.kind==Kind::Main).ok_or("main OB absent")?;
+        self.invoke(i,m,elapsed,self.clock_us,Instant::now(),None,false)
     }
     fn reset(&mut self)->Result<()> {
-        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();}Ok(())
+        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();if let Some(Entry::Compiled(vm))=&mut t.entry{vm.reset()?;}}Ok(())
     }
 }

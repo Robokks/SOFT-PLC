@@ -5,6 +5,7 @@ pub enum State{Stop,Run,Fault}
 #[derive(Default,Debug)]
 pub struct Diagnostics{pub cycles:u64,pub overruns:u64,pub last:Duration,pub max:Duration,pub min:Option<Duration>,pub jitter:Duration,pub max_jitter:Duration,pub resyncs:u64}
 pub trait Program{
+    fn max_tick_period(&self)->Option<Duration>{None}
     fn startup(&mut self,_:&mut Memory)->Result<()>{Ok(())}
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>;
     fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.execute(m,elapsed)}
@@ -17,6 +18,7 @@ pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,sta
 impl<P:Program,I:Io> Runtime<P,I>{
     pub fn new(mut memory:Memory,program:P,io:I,period:Duration,watchdog:Duration)->Result<Self>{
         if period<Duration::from_millis(1)||period>Duration::from_secs(60)||watchdog<Duration::from_millis(1)||watchdog>Duration::from_secs(60){return Err("invalid timing".into());}
+        if program.max_tick_period().is_some_and(|p|period>p){return Err("runtime tick exceeds shortest OB period".into());}
         memory.zero_outputs();Ok(Self{memory,program,io,state:State::Stop,fault:None,period,watchdog,previous:None,next:None,diagnostics:Diagnostics::default()})
     }
     pub fn state(&self)->State{self.state}

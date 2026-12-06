@@ -110,12 +110,17 @@ impl Vm {
         self.scan_elapsed(m,Duration::ZERO)
     }
     pub fn scan_elapsed(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{
+        self.scan_checkpoint(m,elapsed,|_|Ok(()))
+    }
+    /// Cooperative checkpoint before each instruction; no OS-level preemption.
+    pub fn scan_checkpoint(&mut self,m:&mut Memory,elapsed:Duration,mut checkpoint:impl FnMut(&mut Memory)->Result<()>)->Result<()>{
         self.regs.clone_from_slice(&self.initial);
         self.timer_called.fill(false);
         self.state_called.fill(false);
         let dt=i64::try_from(elapsed.as_millis()).map_err(|_|"elapsed time overflow")?;
         let mut pc=0;
         for _ in 0..self.budget{
+            checkpoint(m)?;
             let op=*self.code.get(pc).ok_or("VM fell off program without HALT")?;
             pc+=1;
             match op{
