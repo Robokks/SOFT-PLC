@@ -8,10 +8,15 @@ license = "MIT"
 serialport = { version = "4.7", default-features = false }
 serde_json = "1"
 getrandom = "0.2"
-tonic = { version = "0.12", features = ["transport"] }
+tonic = { version = "0.12", features = ["transport", "tls"] }
 prost = "0.13"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+
+subtle = "2.6"
+
+[dev-dependencies]
+rcgen = "0.13"
 
 [build-dependencies]
 tonic-build = "0.12"
