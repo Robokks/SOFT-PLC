@@ -3,7 +3,7 @@
 //! are owned by bounded workers. No endpoints are opened by the offline API.
 use serde::Deserialize;
 use softplc_core::{memory::{Memory,Result,TagId,Value},runtime::Runtime,scheduler::Scheduler,
- exchange::{self,Failure,ScanLink,WorkerLink,Links},json_io,grpc_io,modbus,modbus_server,serial};
+ exchange::{self,Failure,WorkerLink,Links},json_io,grpc_io,modbus,modbus_server,serial};
 use std::{collections::HashSet,net::SocketAddr,path::{Path,PathBuf},time::Duration,io::Read};
 use crate::Project;
 pub type NetworkCpu=Runtime<Scheduler,Links>;
