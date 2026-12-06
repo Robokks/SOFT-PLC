@@ -29,6 +29,8 @@ pub enum Op {
     Counter{instance:usize,input:usize,control:usize,preset:usize,q:usize,cv:usize},
     UpDown{instance:usize,up:usize,down:usize,reset:usize,load:usize,preset:usize,qu:usize,qd:usize,cv:usize},
     Edge{instance:usize,input:usize,q:usize}, Latch{instance:usize,set:usize,reset:usize,q:usize},
+    ResetInstance{timer:bool,instance:usize,cond:usize},
+    MelsecCounter{instance:usize,input:usize,preset:usize,q:usize,cv:usize},
     Awl(AwlOp),
     Jump{target:usize}, JumpFalse{cond:usize,target:usize}, Halt,
 }
@@ -95,6 +97,15 @@ impl Vm {
             },
             Op::Latch{instance,set,reset,q}=>{
                 if !matches!(self.kind(instance)?,StatefulKind::Sr|StatefulKind::Rs){return Err("latch instance mismatch".into());}self.bools(&[set,reset,q])
+            },
+            Op::ResetInstance{timer,instance,cond}=>{
+                if timer{if instance>=self.timers.len(){return Err("invalid timer reset".into());}}
+                else if !matches!(self.kind(instance)?,StatefulKind::Ctu){return Err("invalid counter reset".into());}
+                self.bools(&[cond])
+            },
+            Op::MelsecCounter{instance,input,preset,q,cv}=>{
+                if !matches!(self.kind(instance)?,StatefulKind::Ctu){return Err("MELSEC counter instance mismatch".into());}
+                self.bools(&[input,q])?;self.types(preset,&Value::DInt(0))?;self.types(cv,&Value::DInt(0))
             },
             Op::Awl(op)=>op.validate(m,&self.initial,self.code.len()),
             Op::Jump{target}=>self.target(target),
@@ -167,6 +178,15 @@ impl Vm {
                     let (s,r)=(self.boolean(set)?,self.boolean(reset)?);
                     let out=match self.take_state(instance)?{Stateful::Sr(t)=>t.scan(s,r),Stateful::Rs(t)=>t.scan(s,r),_=>return Err("latch mismatch".into())};
                     self.regs[q]=Value::Bool(out);
+                },
+                Op::ResetInstance{timer,instance,cond}=>{
+                    if self.boolean(cond)?{if timer{self.timers[instance]=Timer::new(self.timer_kinds[instance]);}
+                    else{self.states[instance]=Stateful::new(self.state_kinds[instance]);}}
+                },
+                Op::MelsecCounter{instance,input,preset,q,cv}=>{
+                    let (i,p)=(self.boolean(input)?,self.dint(preset)?);
+                    let Stateful::Ctu(c)=self.take_state(instance)? else{return Err("MELSEC counter mismatch".into());};
+                    let out=c.scan_saturating(i,p)?;self.regs[q]=Value::Bool(out.q);self.regs[cv]=Value::DInt(out.cv);
                 },
                 Op::Awl(op)=>{if let Some(target)=self.awl.execute(op,m,&mut self.regs)?{pc=target;}},
                 Op::Jump{target}=>pc=target,

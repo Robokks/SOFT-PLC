@@ -68,6 +68,12 @@ pub struct CounterOutput {pub q:bool,pub cv:i32}
 #[derive(Clone,Debug,Default)]
 pub struct Ctu {cv:i32,previous:bool}
 impl Ctu {
+    /// Nonretentive-to-reset MELSEC up counter: saturates at the preset.
+    pub fn scan_saturating(&mut self,cu:bool,pv:i32)->Result<CounterOutput>{
+        if pv<=0{return Err("counter preset must be positive".into());}
+        if cu&&!self.previous&&self.cv<pv{self.cv+=1;}self.previous=cu;
+        Ok(CounterOutput{q:self.cv>=pv,cv:self.cv})
+    }
     pub fn scan(&mut self,cu:bool,r:bool,pv:i32)->Result<CounterOutput>{
         if r{self.cv=0;self.previous=false;}
         else{
