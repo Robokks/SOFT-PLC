@@ -1,6 +1,7 @@
 """Independent asyncua client exercises real released runtime over TCP.
 Python is CI-only; the deployed EXE has no Python dependency."""
 import asyncio
+import http.client
 import json
 import pathlib
 import socket
@@ -20,6 +21,20 @@ def ports():
 def http(port,path="/"):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=3) as r:
         return r.read()
+def assert_forbidden(port, request, expected_body):
+    with socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
+        sock.sendall(request)
+        response=http.client.HTTPResponse(sock)
+        try:
+            response.begin()
+            body=response.read()
+            assert response.status == 403, (
+                f"Expected 403, got {response.status} {response.reason}; body={body!r}")
+            assert expected_body in body, body
+            print(f"HTTP rejection verified: {response.status} {response.reason}; {body!r}", flush=True)
+        finally:
+            response.close()
+
 def value_only(variant):
     # asyncua 1.1.8 set_value is an alias of write_value. Passing a bare
     # Variant adds SourceTimestamp; an explicit DataValue bypasses that.
@@ -111,10 +126,21 @@ async def test():
                     assert tags["Motor"]["value"] is True and tags["Motor"]["opcua_writable"] is False
                     assert tags["I64"]["display"]=="9007199254740993"
                     assert tags["Text"]["value"]=="motor Ω"
-                    # No write route; reject non-local Host (DNS rebinding).
-                    with socket.create_connection(("127.0.0.1",hmi),timeout=3) as s:
-                        s.sendall(b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
-                        assert b"403 Forbidden" in s.recv(1024)
+                    # Parse the complete HTTP status/header, not a single TCP
+                    # recv: a status line may be split across TCP segments.
+                    assert_forbidden(hmi, b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n",
+                                     b"Loopback host required")
+                    # Local clients must not be able to write any PLC tag
+                    # through HTTP, even when OPC UA input writes are enabled.
+                    for target in ("Motor", "Start"):
+                        body=json.dumps({"tag":target,"value":False}).encode("utf-8")
+                        request=(f"POST /api/tags HTTP/1.1\r\nHost: 127.0.0.1:{hmi}\r\n"
+                                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode("ascii")+body
+                        assert_forbidden(hmi, request, b"HMI is read-only")
+                    await expect_value(node("Start"), "Start", True)
+                    await expect_value(node("Motor"), "Motor", True)
+                    after=json.loads(http(hmi,"/api/tags"))
+                    assert {t["name"]:t["value"] for t in after["tags"]}["Motor"] is True
                     await node("Stop").set_value(value_only(ua.Variant(True,ua.VariantType.Boolean)))
                     deadline=time.monotonic()+5
                     while await node("Motor").read_value():

@@ -131,7 +131,7 @@ impl Drop for Services{fn drop(&mut self){
  for t in self.threads.drain(..){let _=t.join();}
 }}
 fn response(s:&mut TcpStream,status:&str,ty:&str,body:&[u8])->std::io::Result<()>{
- write!(s,"HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\r\n",body.len())?;s.write_all(body)
+ let header=format!("HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\r\n",body.len());s.write_all(header.as_bytes())?;s.write_all(body)
 }
 fn http(s:&mut TcpStream,shared:&Shared)->std::io::Result<()>{
  s.set_read_timeout(Some(Duration::from_millis(250)))?;s.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -140,11 +140,20 @@ fn http(s:&mut TcpStream,shared:&Shared)->std::io::Result<()>{
   if start.elapsed()>Duration::from_secs(1)||b.len()>=8192{return response(s,"400 Bad Request","text/plain",b"Invalid request");}
   let n=s.read(&mut chunk)?;if n==0{return Ok(());}b.extend_from_slice(&chunk[..n]);
  }
- let Ok(req)=std::str::from_utf8(&b)else{return response(s,"400 Bad Request","text/plain",b"Invalid request");};
+ // Interpret only the HTTP header, not a coalesced request body.
+ let end=b.windows(4).position(|x|x==b"\r\n\r\n").ok_or_else(||std::io::Error::other("missing HTTP header terminator"))?;
+ if end+4>8192{return response(s,"400 Bad Request","text/plain",b"Invalid request");}
+ let Ok(req)=std::str::from_utf8(&b[..end])else{return response(s,"400 Bad Request","text/plain",b"Invalid request");};
  let mut lines=req.split("\r\n");let first=lines.next().unwrap_or("");let mut host=None;
  for l in lines.take_while(|l|!l.is_empty()){if let Some((k,v))=l.split_once(':'){if k.eq_ignore_ascii_case("host"){if host.is_some(){return response(s,"400 Bad Request","text/plain",b"Duplicate host");}host=Some(v.trim());}}}
  let port=s.local_addr()?.port();let expected=format!("127.0.0.1:{port}");let localhost=format!("localhost:{port}");
  if host!=Some(expected.as_str())&&host!=Some(localhost.as_str()){return response(s,"403 Forbidden","text/plain",b"Loopback host required");}
+ // The HMI is intentionally read-only. Reject every non-GET method,
+ // including writes to either inputs or outputs, before any route logic.
+ let mut parts=first.split_ascii_whitespace();
+ let (Some(method),Some(_path),Some(version),None)=(parts.next(),parts.next(),parts.next(),parts.next())else{return response(s,"400 Bad Request","text/plain",b"Invalid request line");};
+ if !matches!(version,"HTTP/1.0"|"HTTP/1.1"){return response(s,"400 Bad Request","text/plain",b"Invalid HTTP version");}
+ if method!="GET"{return response(s,"403 Forbidden","text/plain",b"HMI is read-only; writes are forbidden");}
  match first{
   "GET / HTTP/1.1"|"GET / HTTP/1.0"=>response(s,"200 OK","text/html; charset=utf-8",PAGE.as_bytes()),
   "GET /api/tags HTTP/1.1"|"GET /api/tags HTTP/1.0"=>{

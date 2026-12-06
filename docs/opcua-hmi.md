@@ -45,3 +45,9 @@ release EXE and packaged Windows EXE; tests namespace browse, typed reads
 and writes, actual motor logic, wrong type/oversized string/output rejection,
 HTTP HTML and live data and Host check. Physical/remote HMI qualification
 and production security remain outstanding.
+
+HTTP method policy: valid non-GET requests receive 403 Forbidden, including
+POST attempts targeting simulated inputs or physical outputs. Non-local Host
+headers are also rejected with 403. The independent smoke test parses the
+complete HTTP response across TCP segments and verifies that attempted
+writes leave the original PLC values unchanged.
