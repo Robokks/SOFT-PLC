@@ -1,0 +1,163 @@
+#![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
+use eframe::egui::{self,Color32,RichText};
+use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported},worker::{Worker,Command,Snapshot}};
+use softplc_core::runtime::State;
+use std::{path::Path,time::Duration};
+struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32}
+#[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics}
+impl Studio{
+ fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0}}
+ fn command(&mut self,c:Command){if let Err(e)=self.worker.send(c){self.notice=e;}}
+ fn changed(&mut self){self.dirty=true;self.imported=None;}
+ fn file_result(&mut self,r:Result<(),String>,success:&str){self.notice=r.err().unwrap_or_else(||success.into());}
+ fn toolbar(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+  ui.horizontal_wrapped(|ui|{
+   ui.heading("SOFT PLC");ui.label(RichText::new("ENGINEERING STUDIO").small().strong());ui.separator();
+   ui.colored_label(Color32::from_rgb(238,176,75),"OFFLINE SIMULATION");
+   let color=match s.state{State::Run=>Color32::GREEN,State::Stop=>Color32::LIGHT_GRAY,State::Fault=>Color32::LIGHT_RED};
+   ui.colored_label(color,format!("{:?}",s.state).to_uppercase());if self.dirty{ui.label("Unbuilt changes");}
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Build")).clicked(){match self.worker.send(Command::Build(self.project.clone())){Ok(())=>{self.dirty=false;self.notice="Build submitted".into();},Err(e)=>self.notice=e}}
+   if ui.add_enabled(s.loaded&&!self.dirty&&s.state==State::Stop,egui::Button::new("RUN")).clicked(){self.command(Command::Run);}
+   if ui.add_enabled(s.loaded,egui::Button::new("STOP")).clicked(){self.command(Command::Stop);}
+   if ui.add_enabled(s.loaded&&s.state!=State::Run,egui::Button::new("RESET")).clicked(){self.command(Command::Reset);}
+   if ui.add_enabled(s.loaded&&!self.dirty&&s.state==State::Stop,egui::Button::new("Single scan")).clicked(){self.command(Command::Step);}
+  });
+  ui.horizontal(|ui|{
+   ui.label("Project file");ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(310.0));
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("Open")).clicked(){match Project::load(Path::new(&self.path)){Ok(p)=>{self.project=p;self.ob=0;self.net=0;self.changed();self.notice="Project loaded; build required".into();},Err(e)=>self.notice=e}}
+   if ui.button("Save as new file").clicked(){let r=self.project.save(Path::new(&self.path));self.file_result(r,"Saved project");}
+   if ui.add_enabled(s.state!=State::Run,egui::Button::new("New")).clicked(){self.project=Project::default();self.ob=0;self.net=0;self.changed();}
+  });
+ }
+ fn explorer(&mut self,ui:&mut egui::Ui,running:bool){
+  ui.heading("Project explorer");
+  ui.add_enabled_ui(!running,|ui|{if ui.text_edit_singleline(&mut self.project.name).changed(){self.dirty=true;}});
+  ui.separator();
+  if self.project.import.is_some(){
+   ui.label("Imported project");
+   if let Some(x)=&self.imported{egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for name in &x.blocks{ui.label(name);}});}
+   ui.selectable_value(&mut self.tab,Tab::Import,"Import / block selection");
+  }else{
+   let mut choice=None;
+   for (i,o) in self.project.obs.iter().enumerate(){
+    egui::CollapsingHeader::new(format!("OB{} · {:?}",o.number,o.kind)).id_salt(("ob",i)).default_open(i==self.ob).show(ui,|ui|{
+     for (j,n) in o.networks.iter().enumerate(){if ui.selectable_label(self.ob==i&&self.net==j&&self.tab==Tab::Program,format!("{} · {:?}",n.name,n.language)).clicked(){choice=Some((i,j));}}
+    });
+   }
+   if let Some((i,j))=choice{self.ob=i;self.net=j;self.tab=Tab::Program;}
+   if ui.add_enabled(!running,egui::Button::new("+ OB")).clicked(){let mut o=Ob::main();o.kind=ObKind::Cyclic;o.number=(2..=65535).find(|n|!self.project.obs.iter().any(|o|o.number==*n)).unwrap_or(65535);self.project.obs.push(o);self.ob=self.project.obs.len()-1;self.net=0;self.dirty=true;}
+   ui.separator();ui.label("Data blocks / variables");
+   let mut dbs:Vec<_>=self.project.tags.iter().filter(|t|t.region==Region::DB).map(|t|t.db).collect();dbs.sort_unstable();dbs.dedup();
+   for db in dbs{ui.label(format!("DB{db}"));}
+   ui.selectable_value(&mut self.tab,Tab::Tags,format!("PLC tags ({})",self.project.tags.len()));
+  }
+  ui.separator();ui.selectable_value(&mut self.tab,Tab::Watch,"Watch table");ui.selectable_value(&mut self.tab,Tab::Diagnostics,"CPU diagnostics");ui.selectable_value(&mut self.tab,Tab::Import,"Vendor import");
+ }
+ fn program(&mut self,ui:&mut egui::Ui){
+  if self.project.import.is_some(){ui.label("Imported blocks are read-only in this version. Select a block in Import.");return;}
+  let Some(ob)=self.project.obs.get_mut(self.ob)else{ui.label("Select an OB");return;};
+  ui.heading(format!("OB{} · program editor",ob.number));
+  ui.horizontal_wrapped(|ui|{
+   ui.label("Number");self.dirty|=ui.add(egui::DragValue::new(&mut ob.number).range(1..=65535)).changed();
+   egui::ComboBox::from_id_salt("ob_kind").selected_text(format!("{:?}",ob.kind)).show_ui(ui,|ui|{for k in [ObKind::Main,ObKind::Startup,ObKind::Cyclic]{self.dirty|=ui.selectable_value(&mut ob.kind,k,format!("{k:?}")).changed();}});
+   ui.label("Period ms");self.dirty|=ui.add(egui::DragValue::new(&mut ob.period_ms).range(1..=60000)).changed();ui.label("Priority");self.dirty|=ui.add(egui::DragValue::new(&mut ob.priority).range(0..=99)).changed();
+   ui.label("Watchdog ms");self.dirty|=ui.add(egui::DragValue::new(&mut ob.watchdog_ms).range(1..=60000)).changed();
+  });
+  let mut remove_ob=false;
+  ui.horizontal(|ui|{
+   if ui.button("+ Network").clicked(){let mut n=Network::new();n.name=format!("Network_{}",ob.networks.len()+1);ob.networks.push(n);self.net=ob.networks.len()-1;self.dirty=true;}
+   if ui.add_enabled(ob.networks.len()>1,egui::Button::new("Remove selected network")).clicked(){if self.net<ob.networks.len(){ob.networks.remove(self.net);self.net=self.net.min(ob.networks.len()-1);self.dirty=true;}}
+   if ui.button("Remove OB").clicked(){remove_ob=true;}
+  });
+  if remove_ob{self.project.obs.remove(self.ob);self.ob=0;self.net=0;self.dirty=true;return;}
+  let Some(n)=ob.networks.get_mut(self.net)else{return;};
+  ui.horizontal(|ui|{
+   self.dirty|=ui.text_edit_singleline(&mut n.name).changed();
+   egui::ComboBox::from_id_salt("language").selected_text(format!("{:?}",n.language)).show_ui(ui,|ui|{for l in Lang::ALL{self.dirty|=ui.selectable_value(&mut n.language,l,format!("{l:?}")).changed();}});
+   if n.source.is_empty()&&ui.button("Insert example").clicked(){n.source=example(n.language).into();self.dirty=true;}
+  });
+  if matches!(n.language,Lang::LAD|Lang::FBD|Lang::SFC){ui.label("Graph source (JSON). Preview reflects valid source; edits compile on Build.");preview(ui,n);}
+  egui::ScrollArea::both().auto_shrink([false,false]).show(ui,|ui|{self.dirty|=ui.add(egui::TextEdit::multiline(&mut n.source).code_editor().desired_width(f32::INFINITY).desired_rows(18)).changed();});
+ }
+ fn tags(&mut self,ui:&mut egui::Ui){
+  ui.heading("PLC tag definitions");ui.label("Blank offset = symbolic storage. DB number and explicit offsets are validated at Build.");
+  if ui.button("+ Tag").clicked(){let name=format!("Tag_{}",self.project.tags.len()+1);self.project.tags.push(Tag::new(&name,Region::Marker));self.dirty=true;}
+  let mut delete=None;
+  egui::ScrollArea::both().show(ui,|ui|{egui::Grid::new("tag_defs").striped(true).show(ui,|ui|{
+   for x in ["Name","Area","DB","Offset","Bit","Type","Initial",""]{ui.strong(x);}ui.end_row();
+   for (i,t) in self.project.tags.iter_mut().enumerate(){ui.push_id(i,|ui|{
+    self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(120.0)).changed();
+    egui::ComboBox::from_id_salt("region").selected_text(format!("{:?}",t.region)).show_ui(ui,|ui|{for r in [Region::Input,Region::Output,Region::Marker,Region::DB,Region::Local]{self.dirty|=ui.selectable_value(&mut t.region,r,format!("{r:?}")).changed();}});
+    self.dirty|=ui.add(egui::DragValue::new(&mut t.db).range(1..=65535)).changed();
+    let mut explicit=t.offset.is_some();if ui.checkbox(&mut explicit,"").changed(){t.offset=explicit.then_some(0);if !explicit{t.bit=None;}self.dirty=true;}
+    if let Some(o)=&mut t.offset{self.dirty|=ui.add(egui::DragValue::new(o)).changed();}
+    let mut bit=t.bit.is_some();if ui.checkbox(&mut bit,"").changed(){t.bit=bit.then_some(0);self.dirty=true;}
+    if let Some(b)=&mut t.bit{self.dirty|=ui.add(egui::DragValue::new(b).range(0..=7)).changed();}
+    self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.datatype).desired_width(75.0)).changed();
+    self.dirty|=ui.add(egui::TextEdit::singleline(&mut t.initial).desired_width(80.0)).changed();
+    if ui.small_button("Remove").clicked(){delete=Some(i);}ui.end_row();
+   });}
+  });});
+  if let Some(i)=delete{self.project.tags.remove(i);self.dirty=true;}
+ }
+ fn import(&mut self,ui:&mut egui::Ui){
+  ui.heading("Vendor project import");ui.label("Exported XML / ZIP / instruction CSV only. Imported logic is read-only; compile a selected supported block.");
+  let mut active=self.project.import.is_some();
+  if ui.checkbox(&mut active,"Use imported project").changed(){self.project.import=if active{Some(Import{kind:ImportKind::TiaXml,path:String::new(),selected:String::new(),instance_db:String::new(),hex_xy:false,timer_base_ms:100})}else{None};self.changed();}
+  let Some(i)=&mut self.project.import else{return;};
+  let mut change=false;
+  egui::ComboBox::from_id_salt("import_kind").selected_text(format!("{:?}",i.kind)).show_ui(ui,|ui|{for k in [ImportKind::TiaXml,ImportKind::TiaZip,ImportKind::GxXml,ImportKind::GxCsv]{change|=ui.selectable_value(&mut i.kind,k,format!("{k:?}")).changed();}});
+  ui.horizontal(|ui|{ui.label("Export path");change|=ui.add(egui::TextEdit::singleline(&mut i.path).desired_width(400.0)).changed();});
+  change|=ui.checkbox(&mut i.hex_xy,"GX hexadecimal X/Y").changed();ui.horizontal(|ui|{ui.label("GX timer base ms");change|=ui.add(egui::DragValue::new(&mut i.timer_base_ms).range(1..=60000)).changed();});
+  if change{self.dirty=true;self.imported=None;}
+  if ui.button("Inspect export").clicked(){match i.inspect(){Ok(x)=>{if !x.executable.contains(&i.selected){i.selected=x.executable.first().cloned().unwrap_or_default();}self.notice=format!("Imported {} blocks / {} tags or devices",x.blocks.len(),x.tags);self.imported=Some(x);self.dirty=true;},Err(e)=>{self.imported=None;self.notice=e;}}}
+  if let Some(x)=&self.imported{egui::ComboBox::from_id_salt("import_block").selected_text(&i.selected).show_ui(ui,|ui|{for b in &x.executable{self.dirty|=ui.selectable_value(&mut i.selected,b.clone(),b).changed();}});}
+  ui.horizontal(|ui|{ui.label("Selected block");self.dirty|=ui.text_edit_singleline(&mut i.selected).changed();});
+  ui.horizontal(|ui|{ui.label("Instance DB (TIA FB only)");self.dirty|=ui.text_edit_singleline(&mut i.instance_db).changed();});
+ }
+ fn watch(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+  ui.heading("Watch table");ui.horizontal(|ui|{ui.label("Filter");ui.text_edit_singleline(&mut self.filter);ui.label(format!("{} tags",s.tags.len()));});
+  ui.horizontal(|ui|{ui.label("Simulated input");egui::ComboBox::from_id_salt("input_tag").selected_text(&self.input_name).show_ui(ui,|ui|{for t in s.tags.iter().filter(|t|t.input){ui.selectable_value(&mut self.input_name,t.name.clone(),&t.name);}});
+   ui.text_edit_singleline(&mut self.input_value);if ui.add_enabled(s.loaded&&!self.dirty&&!self.input_name.is_empty(),egui::Button::new("Apply")).clicked(){self.command(Command::Input(self.input_name.clone(),self.input_value.clone()));}
+  });
+  let filter=self.filter.to_lowercase();let rows:Vec<_>=s.tags.iter().filter(|t|t.name.to_lowercase().contains(&filter)).collect();
+  egui::ScrollArea::vertical().show_rows(ui,24.0,rows.len(),|ui,range|{for r in range{let t=rows[r];ui.horizontal(|ui|{ui.add_sized([220.0,22.0],egui::Label::new(&t.name));ui.label(format!("{:?}",t.value));if t.input{ui.label("SIM INPUT");}});}});
+ }
+}
+impl eframe::App for Studio{
+ fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+  let s=self.worker.snapshot();ctx.request_repaint_after(Duration::from_millis(100));
+  egui::TopBottomPanel::top("toolbar").show(ctx,|ui|self.toolbar(ui,&s));
+  egui::SidePanel::left("explorer").resizable(true).default_width(235.0).show(ctx,|ui|self.explorer(ui,s.state==State::Run));
+  egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(&s.message);if !self.notice.is_empty(){ui.separator();ui.label(&self.notice);}ui.separator();ui.label(format!("Scans {} | last {} us",s.cycles,s.scan_us));});});
+  egui::CentralPanel::default().show(ctx,|ui|{
+   ui.horizontal(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
+   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Last scan: {} us | max: {} us | overruns: {}",s.scan_us,s.max_us,s.overruns));if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label("Communication: disconnected — offline simulation only. No TCP/UDP/gRPC/Modbus endpoint is opened.");}}
+  });
+  if self.smoke{self.frames+=1;if self.frames>=3{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}}
+ }
+}
+fn example(l:Lang)->&'static str{match l{
+ Lang::ST=>"Motor := Start AND NOT Stop;",
+ Lang::STL=>"A Start\nAN Stop\n= Motor",
+ Lang::IL=>"LD X0\nANI X1\nOUT Y0\nEND",
+ Lang::LAD=>r#"[{"branches":[[{"tag":"Start"},{"tag":"Stop","nc":true}]],"coils":[{"tag":"Motor"}]}]"#,
+ Lang::FBD=>r#"[{"nodes":[{"id":"a","kind":"READ","tag":"Start"},{"id":"b","kind":"WRITE","tag":"Motor"}],"wires":[{"from":{"node":"a","pin":"OUT"},"to":{"node":"b","pin":"IN"}}]}]"#,
+ Lang::SFC=>r#"{"steps":[{"name":"Idle","initial":true,"actions":[]},{"name":"Run","initial":false,"actions":[{"action":0,"qualifier":"N"}]}],"transitions":[{"from":[0],"to":[1],"guard":{"kind":"Bool","tag":"Start","negated":false}},{"from":[1],"to":[0],"guard":{"kind":"Bool","tag":"Stop","negated":false}}],"actions":[{"name":"Motor","status":"Motor"}]}"#
+}}
+fn preview(ui:&mut egui::Ui,n:&Network){
+ let Ok(v)=serde_json::from_str::<serde_json::Value>(&n.source)else{return;};
+ ui.collapsing("Network preview",|ui|{
+  match n.language{
+   Lang::LAD=>{if let Some(nets)=v.as_array(){for net in nets.iter().take(32){if let Some(branches)=net["branches"].as_array(){for b in branches.iter().take(32){ui.horizontal_wrapped(|ui|{ui.monospace("|");if let Some(parts)=b.as_array(){for p in parts.iter().take(32){ui.monospace(format!("—[{}{}]—",if p["nc"].as_bool()==Some(true){"/"}else{""},p["tag"].as_str().or_else(||p["kind"].as_str()).unwrap_or("group")));}}if let Some(coils)=net["coils"].as_array(){for c in coils.iter().take(16){ui.monospace(format!("({})",c["tag"].as_str().unwrap_or("?")));}}ui.monospace("|");});}}}}},
+   Lang::FBD=>{if let Some(nets)=v.as_array(){for net in nets.iter().take(16){ui.horizontal_wrapped(|ui|{if let Some(nodes)=net["nodes"].as_array(){for p in nodes.iter().take(40){ui.group(|ui|{ui.strong(p["kind"].as_str().unwrap_or("?"));ui.monospace(p["id"].as_str().unwrap_or("?"));});}}});if let Some(wires)=net["wires"].as_array(){for w in wires.iter().take(64){ui.monospace(format!("{}.{} → {}.{}",w["from"]["node"].as_str().unwrap_or("?"),w["from"]["pin"].as_str().unwrap_or("?"),w["to"]["node"].as_str().unwrap_or("?"),w["to"]["pin"].as_str().unwrap_or("?")));}}}}},
+   Lang::SFC=>{if let Some(steps)=v["steps"].as_array(){ui.horizontal_wrapped(|ui|{for s in steps.iter().take(32){ui.group(|ui|{ui.label(s["name"].as_str().unwrap_or("?"));if s["initial"].as_bool()==Some(true){ui.strong("Initial");}});}});}if let Some(t)=v["transitions"].as_array(){for x in t.iter().take(64){ui.monospace(format!("{} → {}  {}",x["from"],x["to"],x["guard"]["kind"]));}}},
+   _=>{}
+  }
+ });
+}
+fn main()->eframe::Result<()>{
+ let smoke=std::env::args().any(|a|a=="--smoke");
+ let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1250.0,800.0]).with_min_inner_size([850.0,550.0]),renderer:eframe::Renderer::Glow,..Default::default()};
+ eframe::run_native("SOFT PLC Engineering Studio",options,Box::new(move|cc|{cc.egui_ctx.set_visuals(egui::Visuals::dark());Ok(Box::new(Studio::new(smoke)))}))
+}

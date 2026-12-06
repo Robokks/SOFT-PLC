@@ -14,9 +14,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install native Studio dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth
       - run: rustup update stable
       - run: cargo +stable test --workspace
       - run: cargo +stable build --workspace --release
+      - name: Native Studio GUI smoke (Linux)
+        if: runner.os == 'Linux'
+        run: timeout 30s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 target/release/softplc-studio --smoke
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: native-studio-windows-x64
+          path: target/release/softplc-studio.exe
+          if-no-files-found: error
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

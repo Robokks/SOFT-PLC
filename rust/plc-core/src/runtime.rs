@@ -49,3 +49,8 @@ impl<P:Program,I:Io> Runtime<P,I>{
         let next=due+self.period;let now=Instant::now();self.next=if next<=now{self.diagnostics.resyncs=self.diagnostics.resyncs.saturating_add(1);Some(now+self.period)}else{Some(next)};Ok(())
     }
 }
+
+// Offline simulator only: external drivers retain exclusive ownership of real inputs.
+impl<P:Program> Runtime<P,VirtualIo>{
+ pub fn set_virtual_input(&mut self,name:&str,value:Value)->Result<()>{let id=self.memory.find(name).ok_or("unknown simulation input")?;if !self.memory.is_input(id)?{return Err("only simulation input tags may be edited".into());}self.memory.write(id,value)}
+}
