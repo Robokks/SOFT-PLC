@@ -116,6 +116,8 @@ fn read(s:&mut TcpStream,mut b:&mut[u8],deadline:Instant)->Result<()>{
  while !b.is_empty(){let left=deadline.saturating_duration_since(Instant::now());if left.is_zero(){return Err("server deadline".into());}s.set_read_timeout(Some(left)).map_err(|e|e.to_string())?;let n=s.read(b).map_err(|e|e.to_string())?;if n==0{return Err("EOF".into());}b=&mut b[n..];}Ok(())
 }
 fn serve(mut stream:TcpStream,slave:Arc<Mutex<Slave>>,id:u64,stop:Arc<AtomicBool>,timeout:Duration)->Result<()>{
+ stream.set_nonblocking(false).map_err(|e|e.to_string())?;
+ stream.set_nodelay(true).map_err(|e|e.to_string())?;
  while !stop.load(Ordering::Acquire){
   let deadline=Instant::now()+timeout;let mut h=[0;7];read(&mut stream,&mut h,deadline)?;
   let len=word(&h,4)as usize;if h[2..4]!=[0,0]||!(2..=254).contains(&len){return Err("invalid MBAP".into());}

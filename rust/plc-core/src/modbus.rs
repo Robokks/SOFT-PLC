@@ -35,8 +35,8 @@ impl Transport for Tcp{
    let mut sent=0;while sent<frame.len(){s.set_write_timeout(Some(left(deadline)?)).map_err(|e|e.to_string())?;let n=s.write(&frame[sent..]).map_err(|e|e.to_string())?;if n==0{return Err("Modbus TCP write EOF".into());}sent+=n;}
    let mut h=[0;7];exact(s,&mut h,deadline)?;let len=u16::from_be_bytes([h[4],h[5]])as usize;
    if h[..2]!=self.tx.to_be_bytes()||h[2..4]!=[0,0]||h[6]!=unit||!(2..=254).contains(&len){return Err("invalid Modbus TCP header".into());}
-   let mut reply=vec![0;len-1];exact(s,&mut reply,deadline)?;check_reply(pdu,&reply)?;Ok(reply)
-  })();if result.is_err(){self.stream=None;}result
+   let mut reply=vec![0;len-1];exact(s,&mut reply,deadline)?;Ok(reply)
+  })();if result.is_err(){self.stream=None;}let reply=result?;if let Err(e)=check_reply(pdu,&reply){if !(reply.len()==2&&reply[0]==(pdu[0]|128)){self.stream=None;}return Err(e);}Ok(reply)
  }
 }
 fn check_reply(pdu:&[u8],reply:&[u8])->Result<()>{if reply.first()==Some(&(pdu[0]|128))&&reply.len()==2{return Err(format!("Modbus exception {}",reply[1]));}if reply.first()!=pdu.first(){return Err("Modbus function mismatch".into());}Ok(())}
