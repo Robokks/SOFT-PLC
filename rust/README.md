@@ -110,3 +110,31 @@ sorting in the scan. Symbolic and declared I/Q/M/DB addresses share the STL
 resolver. Supports the requested standard FBs plus XOR/MOD and contact/coil
 modes. No arbitrary vendor FBD XML, user-defined FB call, implicit EN/ENO or
 in-place wire feedback; those require additional compiler/import work.
+
+### Batch 6 Item 5 — Sequential Function Control
+
+`sfc::Chart::new` accepts typed steps, transitions and actions; initial
+marking activates on construction/RESET. `Task::sequential(config,chart)`
+integrates with OB dispatch, cooperative checkpoints, watchdog and recursive
+reset. Actions may expose a BOOL status tag, execute a compiled LAD/ST/STL/IL/FBD
+VM, or call a nested chart. Nested charts pause when disabled and resume from
+their marking; CPU RESET resets the entire hierarchy. No automatic undo of
+arbitrary action-body writes: use status outputs or explicit exit actions.
+A scan executes qualifiers/actions for the current marking, evaluates
+boolean or scan-driven TON guards, selects disjoint enabled transitions in
+declaration order, and commits the new marking simultaneously. Successors
+execute actions next scan; no same-scan transition cascades. Parallel
+divergence/convergence uses multiple endpoints, alternatives use source order.
+Already-active successors not consumed by the transition are rejected at
+runtime by not firing (safe single-token marking). Active elapsed, last
+duration, cumulative time and activation count are available per step.
+N/S/R/P/L/D/SD/DS/SL supported: P is entry pulse; L/D use elapsed completed
+scans; SD delay survives deactivation, DS cancels on exit, SL continues to
+deadline after exit. Reset wins in its activation scan and cancels pending
+timed stored requests. Shared action runs once per scan even if multiple
+steps request it. Durations in integer milliseconds 1 ms..24 h, quantized
+to scan boundaries. Limits: 4096 total chart items/endpoints/bindings, eight
+nested levels. No allocation of chart traversal buffers during scans.
+This is a typed chart API, not vendor SFC XML import or a claim of complete
+IEC/vendor conformance. Status outputs represent the action phase, while
+step state reflects the committed marking for the next scan.

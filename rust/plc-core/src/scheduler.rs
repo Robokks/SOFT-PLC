@@ -1,5 +1,5 @@
 //! Cooperative OB dispatch, with VM instruction checkpoints. No hardware preemption.
-use crate::{memory::{Memory,Result,Value},runtime::Program,vm::Vm};
+use crate::{memory::{Memory,Result,Value},runtime::Program,vm::Vm,sfc::Chart};
 use std::{collections::HashSet,time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -12,7 +12,7 @@ pub struct TaskDiagnostics {
     pub max_duration:Duration,pub max_release_jitter:Duration,
 }
 type Callback=Box<dyn FnMut(&mut Memory,Duration)->Result<()>+Send>;
-enum Entry { Callback(Callback), Compiled(Vm) }
+enum Entry { Callback(Callback), Compiled(Vm), Sequential(Chart) }
 pub struct Task {
     config:Config, entry:Option<Entry>,order:usize, diagnostics:TaskDiagnostics,
     next_us:u128,last_us:Option<u128>,
@@ -22,6 +22,7 @@ impl Task {
         Self{config,order:0,entry:Some(Entry::Callback(Box::new(entry))),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}
     }
     pub fn compiled(config:Config,vm:Vm)->Self{Self{config,order:0,entry:Some(Entry::Compiled(vm)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
+    pub fn sequential(config:Config,chart:Chart)->Self{Self{config,order:0,entry:Some(Entry::Sequential(chart)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
     pub fn config(&self)->Config{self.config}
     pub fn diagnostics(&self)->&TaskDiagnostics{&self.diagnostics}
 
@@ -58,6 +59,12 @@ impl Scheduler {
         let result=match &mut entry{
             Entry::Callback(f)=>f(m,elapsed),
             Entry::Compiled(vm)=>vm.scan_checkpoint(m,elapsed,|m|{
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                Ok(())
+            }),
+            Entry::Sequential(chart)=>chart.scan_checkpoint(m,elapsed,&mut |m|{
                 if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
                 if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
                 if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
@@ -107,6 +114,6 @@ impl Program for Scheduler {
         self.invoke(i,m,elapsed,self.clock_us,Instant::now(),None,false)
     }
     fn reset(&mut self)->Result<()> {
-        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();if let Some(Entry::Compiled(vm))=&mut t.entry{vm.reset()?;}}Ok(())
+        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();match &mut t.entry{Some(Entry::Compiled(vm))=>vm.reset()?,Some(Entry::Sequential(chart))=>chart.reset()?,_=>{}}}Ok(())
     }
 }
