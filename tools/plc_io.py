@@ -36,7 +36,28 @@ def encode_frame(frame):
 def decode_frame(data):
     if len(data) > MAX_FRAME:
         raise ProjectError('I/O frame exceeds 64 KiB')
-    frame = json.loads(data.decode('utf-8'))
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ProjectError('Duplicate JSON member: ' + key)
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ProjectError('Non-finite JSON constant: ' + value)
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ProjectError('Non-finite JSON number')
+        return result
+
+    try:
+        frame = json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs,
+                           parse_constant=reject_constant, parse_float=finite_float)
+    except (ValueError, RecursionError, OverflowError) as error:
+        raise ProjectError('Invalid I/O JSON: ' + str(error)) from None
     if not isinstance(frame, dict):
         raise ProjectError('Expected an I/O object')
     return frame
@@ -154,7 +175,11 @@ def scalar(value, typ):
             raise ProjectError('BOOL inputs require true/false')
         return value
     if typ in ('REAL', 'LREAL'):
-        if type(value) not in (int, float) or not math.isfinite(value) or (typ == 'REAL' and abs(value) > 3.402823466e38):
+        try:
+            valid = type(value) in (int, float) and math.isfinite(value) and (typ != 'REAL' or abs(value) <= 3.402823466e38)
+        except OverflowError:
+            valid = False
+        if not valid:
             raise ProjectError('Non-finite or out-of-range real input')
         return value
     bounds = {'BYTE': (0, 255), 'INT': (-32768, 32767), 'DINT': (-2147483648, 2147483647),
@@ -222,7 +247,10 @@ class JsonClient:
                 while True:
                     self.sock.settimeout(remaining(min(deadline, attempt_end)))
                     try:
-                        reply = decode_frame(self.sock.recv(1201))
+                        packet = self.sock.recv(1201)
+                        if len(packet) > 1200:
+                            raise ProjectError('UDP reply exceeds 1200 bytes')
+                        reply = decode_frame(packet)
                     except socket.timeout:
                         break
                     if reply.get('session') == frame['session'] and reply.get('ack') == frame['seq']:

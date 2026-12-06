@@ -291,3 +291,7 @@ Modbus staging and server input leases.
 - [Modbus serial line V1.02](https://www.modbus.org/file/secure/modbusoverserial.pdf)
 - [gRPC Python API](https://grpc.github.io/grpc/python/grpc.html)
 - [gRPC deadlines](https://grpc.io/docs/guides/deadlines/)
+
+### Transport validation and admission
+
+Network JSON rejects duplicate members, non-finite values and malformed or excessively nested payloads. Invalid new JSON requests do not reserve a peer slot. Session IDs are 32 hexadecimal characters and sequence numbers are positive unsigned 64-bit integers. UDP clients reject replies over 1,200 bytes. TCP listeners enforce the configured connection limit before starting a handler thread. Modbus application ACK, staging and latches reset when the CPU generation changes; clients must write fresh data before requesting a new coherent exchange. These protections are not authentication or a physical output safety guarantee.

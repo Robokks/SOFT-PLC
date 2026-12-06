@@ -121,7 +121,7 @@ class ServerWorker:
         started = time.monotonic()
         with self.lock:
             session, seq = frame.get('session'), frame.get('seq')
-            if frame.get('version') != 1 or not isinstance(session, str) or len(session) != 32 or type(seq) is not int or seq < 1:
+            if type(frame.get('version')) is not int or frame['version'] != 1 or not isinstance(session, str) or len(session) != 32 or any(c not in '0123456789abcdefABCDEF' for c in session) or type(seq) is not int or not 1 <= seq <= 2**64 - 1:
                 raise ProjectError('Invalid I/O version/session/sequence')
             if type(frame.get('outputs_enabled')) is not bool or type(frame.get('lease_ms')) is not int or not 1 <= frame['lease_ms'] <= 180000:
                 raise ProjectError('Invalid output enable or lease')
@@ -134,16 +134,16 @@ class ServerWorker:
                 raise ProjectError('Expired session; start a new session with outputs disabled')
             if key not in self.peers and (seq != 1 or frame['outputs_enabled']):
                 raise ProjectError('New sessions require sequence 1 with outputs disabled')
-            peer = self.peer(key)
             snapshot = self.snapshot()
-            if seq == peer['seq']:
+            peer = self.peers.get(key)
+            if peer is not None and seq == peer['seq']:
                 if frame != peer['request']:
                     raise ProjectError('Changed duplicate sequence')
                 # Never replay a RUN output snapshot after STOP/RESET.
                 if peer['epoch'] != snapshot['io_epoch']:
                     raise ProjectError('CPU generation changed; reconnect')
                 return copy.deepcopy(peer['reply'])
-            if seq != peer['seq'] + 1:
+            if seq != (peer['seq'] + 1 if peer is not None else 1):
                 raise ProjectError('Out-of-order sequence')
             updates = {}
             for channel, value in outputs.items():
@@ -152,7 +152,15 @@ class ServerWorker:
                 row = self.channel_rows[channel]
                 value = scalar(value, row['_type'])
                 updates[row['_id']] = value if frame['outputs_enabled'] else False if row['_type'] == 'BOOL' else 0
+            # Invalid new requests must not occupy a peer slot or claim an input.
+            if peer is None:
+                if len(self.peers) >= self.link.get('max_clients', 16):
+                    raise ProjectError('Server client limit reached')
+                if any(ident in self.owners and self.owners[ident] != key for ident in updates):
+                    raise ProjectError('Input is owned by another client')
             self.commit(key, updates, snapshot)
+            if peer is None:
+                peer = self.peer(key)
             snapshot = self.snapshot()
             output_values = self.plc_outputs(snapshot)
             reply = {'version': 1, 'session': session, 'ack': seq, 'ready': snapshot['state'] != 'FAULT',
@@ -171,7 +179,7 @@ class ServerWorker:
                 peer = self.peer(key)
                 snapshot = self.snapshot()
                 if peer['epoch'] != snapshot['io_epoch']:
-                    peer.update(stage={}, latch=None, epoch=snapshot['io_epoch'])
+                    peer.update(stage={}, ack=0, latch=None, epoch=snapshot['io_epoch'])
                 handshake = self.link.get('handshake', {})
                 if function in (1, 2, 3, 4):
                     if len(pdu) != 5:
@@ -269,8 +277,6 @@ class ServerWorker:
             def handle(self):
                 key = 'tcp:' + secrets.token_hex(16)
                 with worker.lock:
-                    if len(worker.sockets) >= worker.link.get('max_clients', 16):
-                        return
                     worker.sockets.add(self.request)
                 try:
                     while not worker.stop_event.is_set():
@@ -314,6 +320,27 @@ class ServerWorker:
                     worker.error(error)
         base = socketserver.UDPServer if protocol == 'udp' else socketserver.ThreadingTCPServer
         class Listener(base):
+            # Admit TCP connections before creating a thread. UDP is single-threaded.
+            slots = threading.BoundedSemaphore(worker.link.get('max_clients', 16))
+
+            def process_request(self, request, client_address):
+                if protocol == 'udp':
+                    return super().process_request(request, client_address)
+                if not self.slots.acquire(blocking=False):
+                    self.shutdown_request(request)
+                    return
+                try:
+                    return super().process_request(request, client_address)
+                except BaseException:
+                    self.slots.release()
+                    raise
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    self.slots.release()
+
             daemon_threads = True
             allow_reuse_address = True
             block_on_close = False

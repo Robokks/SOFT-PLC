@@ -180,6 +180,26 @@ class ModbusFixture:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_strict_io_json(self):
+        for raw in (b'{"x":1,"x":2}', b'{"x":NaN}', b'{"x":Infinity}', b'{"x":1e999}',
+                    b'{"x":' + b'[' * 2000 + b'0' + b']' * 2000 + b'}'):
+            with self.subTest(raw=raw[:30]):
+                with self.assertRaises(ProjectError):
+                    decode_frame(raw)
+        self.assertEqual(decode_frame(b'{"x":1,"y":true}'), {'x': 1, 'y': True})
+
+    def test_udp_oversized_reply_rejected(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(('127.0.0.1', 0));sock.settimeout(2);self.addCleanup(sock.close)
+        client = JsonClient(config('udp', sock.getsockname()[1]));self.addCleanup(client.close)
+        def reply():
+            _, address = sock.recvfrom(1200)
+            sock.sendto(b'{"session":"' + b'a'*32 + b'","ack":1}' + b' '*1200, address)
+        thread = threading.Thread(target=reply, daemon=True);thread.start()
+        with self.assertRaises((ProjectError, OSError)):
+            client.exchange({'session': 'a'*32, 'seq': 1}, time.monotonic() + 1)
+        thread.join(timeout=2)
+
     def test_io_settings_do_not_change_program_identity(self):
         p = copy.deepcopy(PROJECT)
         before = prepare(p).build_id
@@ -422,6 +442,59 @@ class ServerIOTests(unittest.TestCase):
     def apply(self, links):
         self.io.apply(links, self.runtime.command('STATUS'))
         until(lambda: all(worker.ready.is_set() for worker in self.io.workers))
+
+    def test_invalid_json_does_not_consume_peer_slots(self):
+        from plc_io_server import ServerWorker
+        link = config('udp', unused_port());link.update(role='server', max_clients=1)
+        worker = ServerWorker(bind_links([link], self.runtime.command('STATUS'))[0], self.runtime)
+        frame = {'version': 1, 'session': 'a' * 32, 'seq': 1, 'outputs_enabled': False,
+                 'lease_ms': 1000, 'outputs': {'unknown': 1}}
+        with self.assertRaises(ProjectError):
+            worker.exchange(frame)
+        self.assertEqual(worker.status()['clients'], 0)
+        frame.update(session='b' * 32, outputs={'temperature': 10**400})
+        with self.assertRaises(ProjectError):
+            worker.exchange(frame)
+        self.assertEqual(worker.status()['clients'], 0)
+        frame.update(session='c' * 32, outputs={})
+        self.assertTrue(worker.exchange(frame)['ready'])
+        self.assertEqual(worker.status()['clients'], 1)
+
+    def test_tcp_admission_is_bounded_before_handler_creation(self):
+        link = config('tcp', unused_port());link.update(role='server', max_clients=1, lease_ms=3000)
+        self.apply([link])
+        worker = self.io.workers[0]
+        first = socket.create_connection(('127.0.0.1', link['port']), timeout=1)
+        self.addCleanup(first.close)
+        until(lambda: len(worker.sockets) == 1)
+        second = socket.create_connection(('127.0.0.1', link['port']), timeout=1)
+        self.addCleanup(second.close)
+        second.settimeout(1)
+        try:
+            self.assertEqual(second.recv(1), b'')
+        except ConnectionResetError:
+            pass
+        self.assertEqual(len(worker.sockets), 1)
+        first.close()
+        until(lambda: not worker.sockets)
+        # Handler slots must be released after disconnect.
+        until(lambda: worker.server.slots.acquire(blocking=False))
+        worker.server.slots.release()
+
+    def test_modbus_generation_clears_staged_data_and_ack(self):
+        link = config('modbus_tcp', unused_port());link.update(role='server', lease_ms=3000)
+        link['inputs'] = [{'tag': 'DB1.Start', 'area': 'coil', 'address': 0, 'datatype': 'bool'}]
+        link['outputs'] = [{'tag': 'MotorOutput', 'area': 'discrete', 'address': 0, 'datatype': 'bool'}]
+        self.apply([link])
+        client = ModbusClient(link);self.addCleanup(client.close)
+        client.write({'address': 100}, 17, time.monotonic() + 1)
+        self.assertEqual(client.read('holding', 101, 1, time.monotonic() + 1), b'\x00\x11')
+        client.write(link['inputs'][0], True, time.monotonic() + 1)
+        self.runtime.command('RUN')
+        self.assertEqual(client.read('holding', 101, 1, time.monotonic() + 1), b'\x00\x00')
+        client.write({'address': 100}, 17, time.monotonic() + 1)
+        self.assertFalse(values(self.runtime.command('STATUS'))['DB1.Start'])
+        self.runtime.command('STOP')
 
     def test_multi_peer_tcp_udp_grpc_servers(self):
         from plc_io import make_client
