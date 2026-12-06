@@ -57,7 +57,7 @@ fn compiled_checkpoint_services_higher_priority_and_restores_cycle_time(){
     let i=m.declare("I",Area::Marker,None,Value::DInt(0)).unwrap();
     let flag=m.declare("Flag",Area::Marker,None,Value::Bool(false)).unwrap();
     let dt=m.declare("System.CycleTime",Area::Local,None,Value::Time(99)).unwrap();
-    let vm=st::compile("WHILE NOT Flag DO I := I + 1; END_WHILE;",&m,10_000_000).unwrap();
+    let vm=st::compile("WHILE NOT Flag DO I := I + 1; END_WHILE;",&m,1_000_000).unwrap();
     let mut s=Scheduler::new(vec![Task::compiled(cfg(1,Kind::Main,10,1),vm),Task::new(cfg(35,Kind::Cyclic,1,5),move|m,_|{assert_eq!(m.read(dt)?,&Value::Time(1));m.write(flag,Value::Bool(true))})]).unwrap();
     s.startup(&mut m).unwrap();s.execute(&mut m,ms(1)).unwrap();
     assert_eq!(m.read(flag).unwrap(),&Value::Bool(true));assert!(matches!(m.read(i).unwrap(),Value::DInt(n) if *n>=0));
