@@ -10,7 +10,7 @@ struct Shared{epoch:AtomicU64,output:Mutex<Image>,input:Mutex<Input>,lease:Durat
 pub struct ScanLink{shared:Arc<Shared>,inputs:Vec<TagId>,outputs:Vec<TagId>,zeros:Vec<Value>,policy:Failure,lease:Duration,seen:u64,seen_failure:Option<(u64,u64)>,created:Instant,last_good:Option<Instant>,active:bool}
 #[derive(Clone)]
 pub struct WorkerLink{shared:Arc<Shared>,input_types:Vec<Value>}
-fn same(a:&Value,b:&Value)->bool{std::mem::discriminant(a)==std::mem::discriminant(b)&&match b{Value::Real(x)=>x.is_finite(),Value::LReal(x)=>x.is_finite(),Value::String(_)=>false,_=>true}}
+fn same(a:&Value,b:&Value)->bool{std::mem::discriminant(a)==std::mem::discriminant(b)&&match b{Value::Real(x)=>x.is_finite(),Value::LReal(x)=>x.is_finite(),Value::String(s)=>s.len()<=254&&!s.contains('\0'),_=>true}}
 pub fn link(m:&Memory,inputs:Vec<TagId>,outputs:Vec<TagId>,policy:Failure,lease:Duration)->Result<(ScanLink,WorkerLink)>{
  if inputs.len()>128||outputs.len()>128||lease<Duration::from_millis(10)||lease>Duration::from_secs(180){return Err("invalid I/O mapping or lease".into());}
  let mut seen=std::collections::HashSet::new();

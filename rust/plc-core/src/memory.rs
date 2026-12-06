@@ -2,23 +2,26 @@ use std::collections::HashMap;
 pub type Result<T> = std::result::Result<T,String>;
 pub type TagId = usize;
 #[derive(Clone,Debug,PartialEq)]
-pub enum Value { Bool(bool), Byte(u8), Int(i16), DInt(i32), Real(f32), LReal(f64), Time(i64), String(String) }
+pub enum Value { Bool(bool), SInt(i8), LInt(i64), ULInt(u64), Byte(u8), Int(i16), DInt(i32), Real(f32), LReal(f64), Time(i64), String(String) }
 impl Value {
     pub fn zero(&self)->Self {
-        match self { Self::Bool(_)=>Self::Bool(false), Self::Byte(_)=>Self::Byte(0), Self::Int(_)=>Self::Int(0), Self::DInt(_)=>Self::DInt(0), Self::Real(_)=>Self::Real(0.0), Self::LReal(_)=>Self::LReal(0.0), Self::Time(_)=>Self::Time(0), Self::String(_)=>Self::String(String::new()) }
+        match self { Self::Bool(_)=>Self::Bool(false), Self::SInt(_)=>Self::SInt(0), Self::LInt(_)=>Self::LInt(0), Self::ULInt(_)=>Self::ULInt(0), Self::Byte(_)=>Self::Byte(0), Self::Int(_)=>Self::Int(0), Self::DInt(_)=>Self::DInt(0), Self::Real(_)=>Self::Real(0.0), Self::LReal(_)=>Self::LReal(0.0), Self::Time(_)=>Self::Time(0), Self::String(_)=>Self::String(String::new()) }
     }
     fn valid(&self)->bool {
         match self { Self::Real(v)=>v.is_finite(), Self::LReal(v)=>v.is_finite(), Self::String(v)=>v.len()<=254 && !v.contains('\0'), _=>true }
     }
     fn compatible(&self,v:&Self)->bool { std::mem::discriminant(self)==std::mem::discriminant(v) && v.valid() }
     fn width(&self)->usize {
-        match self {Self::Bool(_)|Self::Byte(_)=>1,Self::Int(_)=>2,Self::DInt(_)|Self::Real(_)=>4,Self::LReal(_)|Self::Time(_)=>8,Self::String(_)=>256}
+        match self {Self::Bool(_)|Self::Byte(_)|Self::SInt(_)=>1,Self::Int(_)=>2,Self::DInt(_)|Self::Real(_)=>4,Self::LReal(_)|Self::Time(_)|Self::LInt(_)|Self::ULInt(_)=>8,Self::String(_)=>256}
     }
     fn decode(&self, b:&[u8])->Result<Self>{
         if b.len()!=self.width(){return Err("invalid field width".into());}
         let v=match self{
             Self::Bool(_)=>Self::Bool(b[0]!=0),
             Self::Byte(_)=>Self::Byte(b[0]),
+            Self::SInt(_)=>Self::SInt(b[0] as i8),
+            Self::LInt(_)=>Self::LInt(i64::from_be_bytes(b.try_into().map_err(|_|"LINT width")?)),
+            Self::ULInt(_)=>Self::ULInt(u64::from_be_bytes(b.try_into().map_err(|_|"ULINT width")?)),
             Self::Int(_)=>Self::Int(i16::from_be_bytes(b.try_into().map_err(|_|"INT width")?)),
             Self::DInt(_)=>Self::DInt(i32::from_be_bytes(b.try_into().map_err(|_|"DINT width")?)),
             Self::Real(_)=>Self::Real(f32::from_be_bytes(b.try_into().map_err(|_|"REAL width")?)),
@@ -33,7 +36,7 @@ impl Value {
         if !v.valid(){return Err("invalid raw value".into());}Ok(v)
     }
     fn bytes(&self)->Vec<u8> {
-        match self { Self::Bool(v)=>vec![u8::from(*v)],Self::Byte(v)=>vec![*v],Self::Int(v)=>v.to_be_bytes().to_vec(),Self::DInt(v)=>v.to_be_bytes().to_vec(),Self::Real(v)=>v.to_be_bytes().to_vec(),Self::LReal(v)=>v.to_be_bytes().to_vec(),Self::Time(v)=>v.to_be_bytes().to_vec(),Self::String(v)=>{let mut b=vec![0;256];b[..v.len()].copy_from_slice(v.as_bytes());b} }
+        match self { Self::Bool(v)=>vec![u8::from(*v)],Self::Byte(v)=>vec![*v],Self::SInt(v)=>vec![*v as u8],Self::LInt(v)=>v.to_be_bytes().to_vec(),Self::ULInt(v)=>v.to_be_bytes().to_vec(),Self::Int(v)=>v.to_be_bytes().to_vec(),Self::DInt(v)=>v.to_be_bytes().to_vec(),Self::Real(v)=>v.to_be_bytes().to_vec(),Self::LReal(v)=>v.to_be_bytes().to_vec(),Self::Time(v)=>v.to_be_bytes().to_vec(),Self::String(v)=>{let mut b=vec![0;256];b[..v.len()].copy_from_slice(v.as_bytes());b} }
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
