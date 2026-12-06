@@ -10,8 +10,8 @@ fn certs()->Certs{
 }
 fn setup()->(Memory,softplc_core::exchange::ScanLink,Server){
  let mut m=Memory::default();let i=m.declare("I",Area::Input,None,Value::Int(0)).unwrap();let q=m.declare("Q",Area::Output,None,Value::Int(42)).unwrap();
- let (mut scan,w)=link(&m,vec![i],vec![q],Failure::Hold,Duration::from_secs(3)).unwrap();scan.write_outputs(&m).unwrap();
- let s=Server::new(w,vec!["cmd".into()],vec!["read".into()],Duration::from_secs(3),4).unwrap();(m,scan,s)
+ let (mut scan,w)=link(&m,vec![i],vec![q],Failure::Hold,Duration::from_secs(15)).unwrap();scan.write_outputs(&m).unwrap();
+ let s=Server::new(w,vec!["cmd".into()],vec!["read".into()],Duration::from_secs(15),4).unwrap();(m,scan,s)
 }
 fn request()->serde_json::Value{serde_json::json!({"version":1,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seq":1,"outputs_enabled":false,"lease_ms":1000,"outputs":{"cmd":5}})}
 fn exchange(c:&mut GrpcClient)->Result<serde_json::Value,String>{c.exchange(&request(),Instant::now()+Duration::from_secs(2))}

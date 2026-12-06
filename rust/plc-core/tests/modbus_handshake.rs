@@ -25,3 +25,35 @@ fn exercise(t:&mut impl Transport,m:&mut Memory,scan:&mut softplc_core::exchange
  scan.read_inputs(&mut m).unwrap();assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(true));assert_eq!(m.read(m.find("B").unwrap()).unwrap(),&Value::Bool(true));
  scan.safe_outputs(&m).unwrap();assert_eq!(s.pdu(1,&[3,0,101,0,1]),vec![3,2,0,0]);assert_eq!(s.pdu(1,&[6,0,100,0,1]),vec![134,3]);
 }
+
+struct LostAck<T>{inner:T,lose:bool,requests:usize}
+impl<T:Transport> Transport for LostAck<T>{
+ fn request(&mut self,unit:u8,p:&[u8],d:Instant)->Result<Vec<u8>,String>{
+  let r=self.inner.request(unit,p,d)?;
+  if p[0]==6&&p[1..3]==[0,100]{self.requests+=1;if self.lose{self.lose=false;return Err("injected lost ACK after real wire transaction".into());}}
+  Ok(r)
+ }
+}
+fn device_retry<T:Transport>(inner:T,mut m:Memory,mut scan:softplc_core::exchange::ScanLink){
+ let mut client=Memory::default();let i=client.declare("I",M::Input,None,Value::Int(0)).unwrap();let q=client.declare("Q",M::Output,None,Value::Bool(true)).unwrap();
+ let (mut ci,w)=link(&client,vec![i],vec![q],Failure::Fault,Duration::from_secs(2)).unwrap();
+ let reads=vec![Mapping{area:Area::Input,address:0,format:Format::I16,low_word_first:false}];let writes=vec![Mapping{area:Area::Coil,address:0,format:Format::Bool,low_word_first:false}];
+ let mut d=modbus::Device::new(1,reads,writes,w,Duration::from_millis(10),Duration::from_secs(1)).unwrap().with_handshake(H,2).unwrap();
+ let mut t=LostAck{inner,lose:true,requests:0};ci.write_outputs(&client).unwrap();
+ d.poll(&mut t).unwrap();assert_eq!(t.requests,2);scan.read_inputs(&mut m).unwrap();assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(false));
+ d.poll(&mut t).unwrap();assert_eq!(t.requests,3);scan.read_inputs(&mut m).unwrap();ci.read_inputs(&mut client).unwrap();
+ assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(true));assert_eq!(client.read(i).unwrap(),&Value::Int(42));
+}
+#[test]fn actual_tcp_device_retries_same_sequence(){let(m,scan,s)=setup();let server=TcpServer::bind("127.0.0.1:0".parse().unwrap(),s,4,Duration::from_secs(1)).unwrap();device_retry(modbus::Tcp::new(server.address()),m,scan);}
+#[cfg(unix)]
+#[test]fn actual_rtu_device_retries_same_sequence(){use softplc_core::serial::{SerialWire,RtuServer};let(m,scan,s)=setup();let(a,b)=serialport::TTYPort::pair().unwrap();let _server=RtuServer::spawn(SerialWire::from_port(Box::new(b)),s,19200,11).unwrap();device_retry(modbus::Rtu::new(SerialWire::from_port(Box::new(a)),19200,11).unwrap(),m,scan);}
+#[test]fn expiry_releases_only_stale_tag_and_session(){
+ let(mut m,mut scan,mut s)=setup();
+ // Lease 1 second; peer 2 renews later than peer 1.
+ for (peer,addr) in [(1,0),(2,1)]{assert_eq!(s.pdu(peer,&[5,0,addr,255,0])[0],5);assert_eq!(s.pdu(peer,&[6,0,100,0,1])[0],6);}
+ std::thread::sleep(Duration::from_millis(650));assert_eq!(s.pdu(2,&[5,0,1,255,0])[0],5);assert_eq!(s.pdu(2,&[6,0,100,0,2])[0],6);
+ std::thread::sleep(Duration::from_millis(450));s.maintain().unwrap();scan.read_inputs(&mut m).unwrap();
+ assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(false));assert_eq!(m.read(m.find("B").unwrap()).unwrap(),&Value::Bool(true));assert_eq!(s.pdu(1,&[3,0,101,0,1]),vec![3,2,0,0]);
+ assert_eq!(s.pdu(3,&[5,0,0,255,0])[0],5);assert_eq!(s.pdu(3,&[6,0,100,0,1])[0],6);scan.read_inputs(&mut m).unwrap();
+ assert_eq!(m.read(m.find("A").unwrap()).unwrap(),&Value::Bool(true));
+}
