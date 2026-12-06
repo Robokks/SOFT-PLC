@@ -25,7 +25,7 @@ fn lex(source:&str)->Result<Vec<Token>>{
             Token::Number(source[start..i].into())
         }else{
             let mut found=None;
-            for s in [":=","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
+            for s in [":=","=>",",","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
                 if b[i..].starts_with(s.as_bytes()){found=Some(s);break;}
             }
             let s=found.ok_or_else(||format!("unsupported ST character at byte {i}"))?;
@@ -122,8 +122,11 @@ impl Parser<'_>{
     }
     fn statements(&mut self,depth:usize)->Result<()>{
         if depth>64{return Err("ST statement nesting limit".into());}
-        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF"){
+        while !matches!(self.token(),Token::End)&&!self.word("END_IF")&&!self.word("ELSE")&&!self.word("ELSIF")&&!self.word("END_WHILE"){
+            if self.symbol(";"){continue;}
             if self.eat_word("IF"){self.if_statement(depth+1)?;}
+            else if self.eat_word("WHILE"){self.while_statement(depth+1)?;}
+            else if self.eat_word("RUNG"){self.rung_statement()?;}
             else{
                 let Token::Word(name)=self.take() else{return Err("expected assignment or IF".into());};
                 let tag=self.memory.find(&name).ok_or_else(||format!("unknown or unsupported ST statement: {name}"))?;
@@ -131,6 +134,38 @@ impl Parser<'_>{
                 self.emit(Op::Store{tag,src})?;
             }
         }Ok(())
+    }
+    fn while_statement(&mut self,depth:usize)->Result<()>{
+        if depth>64{return Err("ST statement nesting limit".into());}
+        let start=self.code.len();
+        let cond=self.expr(1,0)?;self.expect_word("DO")?;
+        let exit=self.emit(Op::JumpFalse{cond,target:0})?;
+        self.statements(depth)?;
+        self.expect_word("END_WHILE")?;self.symbol(";");
+        self.emit(Op::Jump{target:start})?;
+        self.patch(exit,self.code.len())?;
+        Ok(())
+    }
+    // Legacy C++ project RUNG syntax: evaluate once, apply coils in source order.
+    fn rung_statement(&mut self)->Result<()>{
+        let cond=self.expr(1,0)?;
+        if !matches!(self.regs[cond],Value::Bool(_)){return Err("RUNG condition must be BOOL".into());}
+        self.expect_symbol("=>")?;
+        loop{
+            let mode=if self.eat_word("SET"){Some(true)}else if self.eat_word("RESET"){Some(false)}else{None};
+            let Token::Word(name)=self.take() else{return Err("expected RUNG coil".into());};
+            let tag=self.memory.find(&name).ok_or_else(||format!("unknown RUNG coil: {name}"))?;
+            if let Some(value)=mode{
+                let skip=self.emit(Op::JumpFalse{cond,target:0})?;
+                let src=self.reg(Value::Bool(value))?;
+                self.emit(Op::Store{tag,src})?;
+                self.patch(skip,self.code.len())?;
+            }else{
+                self.emit(Op::Store{tag,src:cond})?;
+            }
+            if !self.symbol(","){break;}
+        }
+        self.expect_symbol(";")
     }
     fn if_statement(&mut self,depth:usize)->Result<()>{
         if depth>64{return Err("ST statement nesting limit".into());}
@@ -147,13 +182,13 @@ impl Parser<'_>{
             }
             self.patch(false_jump,self.code.len())?;break;
         }
-        self.expect_word("END_IF")?;self.expect_symbol(";")?;
+        self.expect_word("END_IF")?;self.symbol(";");
         for i in ends{self.patch(i,self.code.len())?;}Ok(())
     }
 }
 /// Compile a statement body with existing, exactly named tags. Keywords are case insensitive.
 /// Untyped integers are DINT; decimals are LREAL. Other numeric types use explicit TYPE# literals.
-/// Boolean operators are eager; no calls, loops, declarations or implicit conversions.
+/// Boolean operators are eager; WHILE uses the VM instruction budget. No calls, declarations or implicit conversions.
 pub fn compile(source:&str,memory:&Memory,budget:usize)->Result<Vm>{
     let mut p=Parser{tokens:lex(source)?,pos:0,memory,code:Vec::new(),regs:Vec::new()};
     p.statements(0)?;
