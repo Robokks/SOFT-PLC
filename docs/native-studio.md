@@ -32,3 +32,5 @@ highlighting, advanced diagnostics, complete vendor project linking, Windows
 GUI smoke on physical targets, signed installer and LabVIEW DLL. Existing
 Python/C++ Studio remains unchanged. CI builds the new Windows executable
 artifact and runs Linux GUI smoke under Xvfb with software rendering.
+
+Linux GUI smoke requires `libxkbcommon-x11-0` (and the development package for the unversioned shared-library name), in addition to X11, Mesa software rendering (`libgl1-mesa-dri`), Xvfb and xauth. CI keeps both matrix jobs running independently (`fail-fast: false`) so Linux GUI failures do not cancel Windows release verification. The smoke test launches the actual release executable with a 24-bit virtual display and a bounded timeout.
