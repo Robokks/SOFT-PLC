@@ -1,6 +1,6 @@
 //! Bounded initial ST/SCL statement-body frontend, compiling to the shared VM.
 //! Standard FB calls use explicit instance declarations supplied by the project loader.
-use crate::{memory::{Memory,Result,Value},operations::{Arithmetic,BitOp,Compare},vm::{Op,Vm,TimerKind,StatefulKind}};
+use crate::{blocks::{Definition,Field,Kind,Section},memory::{Area,Memory,Result,TagId,Value},operations::{Arithmetic,BitOp,Compare},vm::{Op,Vm,TimerKind,StatefulKind}};
 #[derive(Debug,Clone,PartialEq)]
 enum Token { Word(String), Number(String), Symbol(&'static str), End }
 fn lex(source:&str)->Result<Vec<Token>>{
@@ -21,11 +21,11 @@ fn lex(source:&str)->Result<Vec<Token>>{
             Token::Word(source[start..i].into())
         }else if b[i].is_ascii_digit(){
             i+=1;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
-            if i<b.len()&&b[i]==b'.'{i+=1;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}}
+            if i<b.len()&&b[i]==b'.'&&!b[i..].starts_with(b".."){i+=1;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}}
             Token::Number(source[start..i].into())
         }else{
             let mut found=None;
-            for s in [":=","=>",",",":","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
+            for s in ["..",":=","=>",",",":","<>","<=",">=",";","(",")","+","-","*","/","=","<",">","#"]{
                 if b[i..].starts_with(s.as_bytes()){found=Some(s);break;}
             }
             let s=found.ok_or_else(||format!("unsupported ST character at byte {i}"))?;
@@ -55,8 +55,22 @@ impl FbKind {
         }
     }
 }
-struct Parser<'a>{tokens:Vec<Token>,pos:usize,memory:&'a Memory,code:Vec<Op>,regs:Vec<Value>,instances:std::collections::HashMap<String,Bound>,loop_exits:Vec<Vec<usize>>}
+#[derive(Clone)]
+struct CustomBound {fields:Vec<(Field,TagId)>,kind:Kind,body:Vec<Token>}
+/// Named project instance; FB requires DB number, FC must have None.
+pub struct UserInstance<'a>{pub name:&'a str,pub source:&'a str,pub db:Option<u32>}
+struct Parser<'a>{tokens:Vec<Token>,pos:usize,memory:&'a Memory,code:Vec<Op>,regs:Vec<Value>,instances:std::collections::HashMap<String,Bound>,loop_exits:Vec<Vec<usize>>,custom:std::collections::HashMap<String,CustomBound>,scope:Option<Vec<(Field,TagId)>>,calls:Vec<String>}
 impl Parser<'_>{
+    fn resolve(&self,name:&str)->Option<TagId>{
+        self.scope.as_ref().and_then(|s|s.iter().find(|(f,_)|f.name==name).map(|(_,id)|*id)).or_else(||self.memory.find(name))
+    }
+    fn target_tag(&self,name:&str)->Result<TagId>{
+        let id=self.resolve(name).ok_or_else(||format!("unknown ST target: {name}"))?;
+        if !self.memory.program_writable(id)?||self.scope.as_ref().is_some_and(|s|s.iter().any(|(f,t)|*t==id&&f.section==Section::Input)){
+            return Err("read-only ST target".into());
+        }
+        Ok(id)
+    }
     fn token(&self)->&Token{&self.tokens[self.pos]}
     fn take(&mut self)->Token{let t=self.token().clone();if t!=Token::End{self.pos+=1;}t}
     fn word(&self,w:&str)->bool{matches!(self.token(),Token::Word(s) if s.eq_ignore_ascii_case(w))}
@@ -130,7 +144,7 @@ impl Parser<'_>{
                     let Token::Number(n)=self.take() else{return Err("expected typed numeric literal".into());};
                     let n=if negative{format!("-{n}")}else{n};return self.literal(&s.to_ascii_uppercase(),&n);
                 }
-                let tag=self.memory.find(&s).ok_or_else(||format!("unknown ST tag: {s}"))?;
+                let tag=self.resolve(&s).ok_or_else(||format!("unknown ST tag: {s}"))?;
                 let dst=self.reg(self.memory.read(tag)?.zero())?;self.emit(Op::Load{dst,tag})?;Ok(dst)
             },
             _=>Err(format!("expected ST expression at token {}",self.pos)),
@@ -165,13 +179,14 @@ impl Parser<'_>{
             else{
                 let Token::Word(name)=self.take() else{return Err("expected assignment or IF".into());};
                 if self.symbol("("){self.call(&name)?;continue;}
-                let tag=self.memory.find(&name).ok_or_else(||format!("unknown or unsupported ST statement: {name}"))?;
+                let tag=self.target_tag(&name)?;
                 self.expect_symbol(":=")?;let src=self.expr(1,0)?;self.expect_symbol(";")?;
                 self.emit(Op::Store{tag,src})?;
             }
         }Ok(())
     }
     fn call(&mut self,name:&str)->Result<()>{
+        if let Some(bound)=self.custom.get(name).cloned(){return self.custom_call(name,bound);}
         let bound=*self.instances.get(name).ok_or_else(||format!("unknown FB instance: {name}"))?;
         let (inputs,outputs)=bound.kind.pins();
         let mut ins=vec![None;inputs.len()];
@@ -187,7 +202,7 @@ impl Parser<'_>{
                     let i=outputs.iter().position(|x|x.eq_ignore_ascii_case(&pin)).ok_or("unknown FB output")?;
                     if outs[i].is_some(){return Err("duplicate FB output".into());}
                     let Token::Word(tag)=self.take() else{return Err("expected FB output tag".into());};
-                    let id=self.memory.find(&tag).ok_or("unknown FB output tag")?;
+                    let id=self.target_tag(&tag)?;
                     if outs.contains(&Some(id)){return Err("aliased FB outputs".into());}
                     outs[i]=Some(id);
                 }else{return Err("expected := or => in FB call".into());}
@@ -211,6 +226,59 @@ impl Parser<'_>{
         };
         self.emit(op)?;
         for (tag,src) in outs.into_iter().zip(o){if let Some(tag)=tag{self.emit(Op::Store{tag,src})?;}}
+        Ok(())
+    }
+    // Inline validated body at the call site, with its own lexical field scope.
+    // Static storage uses the same Memory IDs as the instance DB byte aliases.
+    fn custom_call(&mut self,name:&str,b:CustomBound)->Result<()>{
+        if self.calls.len()>=32||self.calls.iter().any(|n|n==name){return Err("recursive or excessively nested block call".into());}
+        let mut ins=vec![None;b.fields.len()];
+        let mut outs=vec![None;b.fields.len()];
+        if !self.symbol(")"){
+            loop{
+                let Token::Word(pin)=self.take() else{return Err("expected block pin".into());};
+                let i=b.fields.iter().position(|(f,_)|f.name.eq_ignore_ascii_case(&pin)).ok_or("unknown block pin")?;
+                if self.symbol(":="){
+                    if b.fields[i].0.section!=Section::Input||ins[i].is_some(){return Err("invalid block input".into());}
+                    ins[i]=Some(self.expr(1,0)?);
+                }else if self.symbol("=>"){
+                    if b.fields[i].0.section!=Section::Output||outs[i].is_some(){return Err("invalid block output".into());}
+                    let Token::Word(target)=self.take() else{return Err("expected output tag".into());};
+                    let id=self.target_tag(&target)?;
+                    if outs.contains(&Some(id))||b.fields.iter().any(|(_,t)|*t==id){return Err("aliased block output".into());}
+                    outs[i]=Some(id);
+                }else{return Err("expected named block binding".into());}
+                if self.symbol(")"){break;}self.expect_symbol(",")?;
+            }
+        }
+        self.expect_symbol(";")?;
+        for (i,(f,tag)) in b.fields.iter().enumerate(){
+            if f.section==Section::Input&&b.kind==Kind::Fc&&ins[i].is_none(){return Err("missing FC input".into());}
+            if f.section==Section::Temp||b.kind==Kind::Fc{
+                let src=self.reg(f.initial.clone())?;
+                self.emit(Op::Store{tag:*tag,src})?;
+            }
+        }
+        for (i,src) in ins.into_iter().enumerate(){if let Some(src)=src{self.emit(Op::Store{tag:b.fields[i].1,src})?;}}
+        let old_tokens=std::mem::replace(&mut self.tokens,b.body);
+        let old_pos=std::mem::replace(&mut self.pos,0);
+        let old_scope=self.scope.replace(b.fields.clone());
+        let old_loops=std::mem::take(&mut self.loop_exits);
+        self.calls.push(name.to_owned());
+        self.statements(0)?;
+        if self.token()!=&Token::End{return Err("unexpected block body terminator".into());}
+        self.calls.pop();
+        self.tokens=old_tokens;self.pos=old_pos;self.scope=old_scope;self.loop_exits=old_loops;
+        // Capture all outputs before copying any to caller.
+        let mut copies=Vec::new();
+        for (i,target) in outs.into_iter().enumerate(){
+            if let Some(tag)=target{
+                let dst=self.reg(b.fields[i].0.initial.zero())?;
+                self.emit(Op::Load{dst,tag:b.fields[i].1})?;
+                copies.push((tag,dst));
+            }
+        }
+        for (tag,src) in copies{self.emit(Op::Store{tag,src})?;}
         Ok(())
     }
     fn while_statement(&mut self,depth:usize)->Result<()>{
@@ -252,7 +320,7 @@ impl Parser<'_>{
     fn for_statement(&mut self,depth:usize)->Result<()>{
         if depth>64{return Err("ST statement nesting limit".into());}
         let Token::Word(name)=self.take() else{return Err("expected FOR control tag".into());};
-        let tag=self.memory.find(&name).ok_or("unknown FOR control tag")?;
+        let tag=self.target_tag(&name)?;
         if !matches!(self.memory.read(tag)?,Value::DInt(_))||!self.memory.program_writable(tag)?{
             return Err("FOR requires writable DINT control tag".into());
         }
@@ -291,16 +359,28 @@ impl Parser<'_>{
         let selector=self.expr(1,0)?;
         if !matches!(self.regs[selector],Value::DInt(_)){return Err("CASE requires DINT selector".into());}
         self.expect_word("OF")?;
-        let mut labels=std::collections::HashSet::new();
+        let mut labels=std::collections::BTreeMap::<i32,i32>::new();
         let mut ends=Vec::new();
         while matches!(self.token(),Token::Number(_)|Token::Symbol("-")){
             let mut cond=None;
             loop{
-                let label=self.signed_dint()?;
-                if !labels.insert(label){return Err("duplicate CASE label".into());}
-                let b=self.reg(Value::DInt(label))?;
+                let lo=self.signed_dint()?;
+                let hi=if self.symbol(".."){self.signed_dint()?}else{lo};
+                if lo>hi||labels.range(..=hi).next_back().is_some_and(|(_,end)|*end>=lo){
+                    return Err("reversed or overlapping CASE label range".into());
+                }
+                labels.insert(lo,hi);
+                let b=self.reg(Value::DInt(lo))?;
                 let eq=self.reg(Value::Bool(false))?;
-                self.emit(Op::Compare{dst:eq,a:selector,b,op:Compare::Eq})?;
+                if lo==hi{self.emit(Op::Compare{dst:eq,a:selector,b,op:Compare::Eq})?;}
+                else{
+                    let high=self.reg(Value::DInt(hi))?;
+                    let ge=self.reg(Value::Bool(false))?;
+                    let le=self.reg(Value::Bool(false))?;
+                    self.emit(Op::Compare{dst:ge,a:selector,b,op:Compare::Ge})?;
+                    self.emit(Op::Compare{dst:le,a:selector,b:high,op:Compare::Le})?;
+                    self.emit(Op::Bits{dst:eq,a:ge,b:le,op:BitOp::And})?;
+                }
                 cond=Some(if let Some(a)=cond{
                     let dst=self.reg(Value::Bool(false))?;
                     self.emit(Op::Bits{dst,a,b:eq,op:BitOp::Or})?;dst
@@ -327,7 +407,7 @@ impl Parser<'_>{
         loop{
             let mode=if self.eat_word("SET"){Some(true)}else if self.eat_word("RESET"){Some(false)}else{None};
             let Token::Word(name)=self.take() else{return Err("expected RUNG coil".into());};
-            let tag=self.memory.find(&name).ok_or_else(||format!("unknown RUNG coil: {name}"))?;
+            let tag=self.target_tag(&name)?;
             if let Some(value)=mode{
                 let skip=self.emit(Op::JumpFalse{cond,target:0})?;
                 let src=self.reg(Value::Bool(value))?;
@@ -369,6 +449,11 @@ pub fn compile(source:&str,memory:&Memory,budget:usize)->Result<Vm>{
 /// One execution per instance per scan, enforced by the VM.
 /// TIME literals accept a single integral magnitude and unit (ms/s/m/h/d).
 pub fn compile_with_instances(source:&str,memory:&Memory,budget:usize,definitions:&[(&str,FbKind)])->Result<Vm>{
+    let (instances,timers,states)=bind_standard(memory,definitions)?;
+    compile_bound(source,memory,budget,instances,timers,states,std::collections::HashMap::new())
+}
+type StandardBindings=(std::collections::HashMap<String,Bound>,Vec<TimerKind>,Vec<StatefulKind>);
+fn bind_standard(memory:&Memory,definitions:&[(&str,FbKind)])->Result<StandardBindings>{
     if definitions.len()>100_000{return Err("too many FB instances".into());}
     let mut instances=std::collections::HashMap::new();
     let mut timers=Vec::new();let mut states=Vec::new();
@@ -384,9 +469,125 @@ pub fn compile_with_instances(source:&str,memory:&Memory,budget:usize,definition
         };
         instances.insert(name.to_owned(),Bound{kind,index});
     }
-    let mut p=Parser{tokens:lex(source)?,pos:0,memory,code:Vec::new(),regs:Vec::new(),instances,loop_exits:Vec::new()};
+    Ok((instances,timers,states))
+}
+fn compile_bound(source:&str,memory:&Memory,budget:usize,instances:std::collections::HashMap<String,Bound>,timers:Vec<TimerKind>,states:Vec<StatefulKind>,custom:std::collections::HashMap<String,CustomBound>)->Result<Vm>{
+    let mut p=Parser{tokens:lex(source)?,pos:0,memory,code:Vec::new(),regs:Vec::new(),instances,loop_exits:Vec::new(),custom,scope:None,calls:Vec::new()};
     p.statements(0)?;
     if p.token()!=&Token::End{return Err("unexpected ST block terminator".into());}
     p.emit(Op::Halt)?;
     Vm::with_stateful(p.code,p.regs,memory,budget,timers,states)
+}
+
+fn identifier(p:&mut Parser<'_>)->Result<String>{
+    match p.take(){Token::Word(n) if !n.contains('.')=>Ok(n),_=>Err("expected simple identifier".into())}
+}
+fn scalar_type(n:&str)->Result<Value>{
+    Ok(match n.to_ascii_uppercase().as_str(){
+        "BOOL"=>Value::Bool(false),"BYTE"=>Value::Byte(0),"INT"=>Value::Int(0),"DINT"=>Value::DInt(0),
+        "REAL"=>Value::Real(0.0),"LREAL"=>Value::LReal(0.0),"TIME"=>Value::Time(0),
+        _=>return Err("unsupported block field type".into()),
+    })
+}
+fn declared_initial(p:&mut Parser<'_>,kind:&str,zero:Value)->Result<Value>{
+    if !p.symbol(":="){return Ok(zero);}
+    let v=match zero{
+        Value::Bool(_)=>{
+            if p.eat_word("TRUE"){Value::Bool(true)}else if p.eat_word("FALSE"){Value::Bool(false)}else{return Err("expected BOOL initializer".into());}
+        },
+        Value::Time(_)=>{
+            if !(p.eat_word("T")||p.eat_word("TIME")){return Err("expected TIME initializer".into());}
+            p.expect_symbol("#")?;let r=p.time_literal()?;p.regs[r].clone()
+        },
+        _=>{
+            if p.word(kind){p.take();p.expect_symbol("#")?;}
+            let neg=p.symbol("-");
+            let Token::Number(n)=p.take() else{return Err("expected numeric initializer".into());};
+            let n=if neg{format!("-{n}")}else{n};
+            let r=p.literal(&kind.to_ascii_uppercase(),&n)?;p.regs[r].clone()
+        },
+    };Ok(v)
+}
+fn parse_user(source:&str)->Result<(Definition,Vec<Token>)>{
+    let m=Memory::default();
+    let mut p=Parser{tokens:lex(source)?,pos:0,memory:&m,code:Vec::new(),regs:Vec::new(),instances:Default::default(),loop_exits:Vec::new(),custom:Default::default(),scope:None,calls:Vec::new()};
+    let kind=if p.eat_word("FUNCTION_BLOCK"){Kind::Fb}else if p.eat_word("FUNCTION"){Kind::Fc}else{return Err("expected FUNCTION_BLOCK or FUNCTION".into());};
+    let name=identifier(&mut p)?;
+    let mut fields=Vec::new();let mut offset=0u32;
+    if kind==Kind::Fc&&p.symbol(":"){
+        let ret=identifier(&mut p)?;
+        if !ret.eq_ignore_ascii_case("VOID"){
+            fields.push(Field{name:name.clone(),section:Section::Output,initial:scalar_type(&ret)?,offset:None,bit:None});
+        }
+    }
+    loop{
+        let section=if p.eat_word("VAR_INPUT"){Section::Input}
+        else if p.eat_word("VAR_OUTPUT"){Section::Output}
+        else if p.eat_word("VAR_TEMP"){Section::Temp}
+        else if p.eat_word("VAR"){if kind==Kind::Fc{Section::Temp}else{Section::Static}}
+        else{break;};
+        while !p.eat_word("END_VAR"){
+            let mut names=vec![identifier(&mut p)?];
+            while p.symbol(","){names.push(identifier(&mut p)?);}
+            p.expect_symbol(":")?;
+            let ty=identifier(&mut p)?;
+            let initial=declared_initial(&mut p,&ty,scalar_type(&ty)?)?;
+            p.expect_symbol(";")?;
+            for n in names{
+                if fields.len()>=4096||fields.iter().any(|f|f.name.eq_ignore_ascii_case(&n)){return Err("duplicate or excessive block fields".into());}
+                let persistent=kind==Kind::Fb&&section!=Section::Temp;
+                let width=match &initial{Value::Bool(_)|Value::Byte(_)=>1,Value::Int(_)=>2,Value::DInt(_)|Value::Real(_)=>4,_=>8};
+                let bit=if persistent&&matches!(initial,Value::Bool(_)){Some(0)}else{None};
+                fields.push(Field{name:n,section,initial:initial.clone(),offset:if persistent{Some(offset)}else{None},bit});
+                if persistent{offset=offset.checked_add(width).ok_or("DB layout overflow")?;}
+            }
+        }
+        p.symbol(";");
+    }
+    let end=if kind==Kind::Fb{"END_FUNCTION_BLOCK"}else{"END_FUNCTION"};
+    let start=p.pos;
+    while p.token()!=&Token::End&&!p.word(end){p.take();}
+    let mut body=p.tokens[start..p.pos].to_vec();body.push(Token::End);
+    p.expect_word(end)?;p.symbol(";");
+    if p.token()!=&Token::End{return Err("unexpected source after block".into());}
+    let definition=Definition{name,kind,fields};definition.validate()?;Ok((definition,body))
+}
+/// Compile user-defined FB/FC source and main statement body atomically.
+/// FB fields have a deterministic packed byte layout (BOOL uses bit zero of its own byte).
+/// Explicit vendor offsets, VAR_IN_OUT and function expression calls are not yet supported.
+/// User instances are named globally. Calls can nest but recursive cycles are rejected.
+pub fn compile_project(source:&str,memory:&mut Memory,budget:usize,standard:&[(&str,FbKind)],users:&[UserInstance<'_>])->Result<Vm>{
+    if users.len()>4096{return Err("too many user blocks".into());}
+    let mut staged=memory.clone();
+    let (instances,timers,states)=bind_standard(&staged,standard)?;
+    let mut custom=std::collections::HashMap::new();
+    for u in users{
+        if u.name.is_empty()||custom.contains_key(u.name)||instances.contains_key(u.name)||staged.find(u.name).is_some(){return Err("duplicate or invalid user instance".into());}
+        let (definition,body)=parse_user(u.source)?;
+        match (definition.kind,u.db){
+            (Kind::Fb,Some(db)) if db>0&&!staged.has_db(db)=>{definition.instantiate(&mut staged,u.name,db)?;},
+            (Kind::Fc,None)=>{},
+            _=>return Err("invalid or occupied user instance DB".into()),
+        }
+        let mut fields=Vec::new();
+        for f in definition.fields{
+            let id=if f.offset.is_some(){
+                staged.find(&format!("{}.{}",u.name,f.name)).ok_or("missing instance field")?
+            }else{
+                staged.declare(&format!("$local.{}.{}",u.name,f.name),Area::Local,None,f.initial.clone())?
+            };
+            fields.push((f,id));
+        }
+        custom.insert(u.name.to_owned(),CustomBound{fields,kind:definition.kind,body});
+    }
+    // Validate each supplied body even when the main program never calls it.
+    for (name,b) in &custom{
+        let mut p=Parser{tokens:b.body.clone(),pos:0,memory:&staged,code:Vec::new(),regs:Vec::new(),instances:instances.clone(),loop_exits:Vec::new(),custom:custom.clone(),scope:Some(b.fields.clone()),calls:vec![name.clone()]};
+        p.statements(0)?;
+        if p.token()!=&Token::End{return Err("unexpected user block terminator".into());}
+        p.emit(Op::Halt)?;
+        Vm::with_stateful(p.code,p.regs,&staged,budget,timers.clone(),states.clone())?;
+    }
+    let vm=compile_bound(source,&staged,budget,instances,timers,states,custom)?;
+    *memory=staged;Ok(vm)
 }

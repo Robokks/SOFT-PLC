@@ -64,6 +64,7 @@ impl Memory {
         let t=self.tags.get(id).ok_or("invalid tag")?;
         Ok(t.area!=Area::Input&&t.name!="System.CycleTime")
     }
+    pub fn has_db(&self,db:u32)->bool{self.tags.iter().any(|t|t.area==Area::Db(db))}
     pub fn find(&self,name:&str)->Option<TagId>{self.names.get(name).copied()}
     pub fn find_address(&self,a:Address)->Option<TagId>{self.addresses.get(&a).copied()}
     pub fn read(&self,id:TagId)->Result<&Value>{self.tags.get(id).map(|t|&t.value).ok_or_else(||"invalid tag".into())}
