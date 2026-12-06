@@ -1,6 +1,7 @@
 //! Bounded, typed register IR shared by future language frontends.
 use crate::{memory::{Memory,Result,TagId,Value},operations::{self,Arithmetic,Compare,BitOp},runtime::Program};
 use std::time::Duration;
+use crate::stl::{AwlOp,AwlState};
 use crate::instructions::{Ton,Tof,Tp,Tonr,Ctu,Ctd,Ctud,RisingEdge,FallingEdge,Sr,Rs};
 #[derive(Clone,Copy,Debug)]
 pub enum StatefulKind { Tonr,Ctu,Ctd,Ctud,Rising,Falling,Sr,Rs }
@@ -28,9 +29,10 @@ pub enum Op {
     Counter{instance:usize,input:usize,control:usize,preset:usize,q:usize,cv:usize},
     UpDown{instance:usize,up:usize,down:usize,reset:usize,load:usize,preset:usize,qu:usize,qd:usize,cv:usize},
     Edge{instance:usize,input:usize,q:usize}, Latch{instance:usize,set:usize,reset:usize,q:usize},
+    Awl(AwlOp),
     Jump{target:usize}, JumpFalse{cond:usize,target:usize}, Halt,
 }
-pub struct Vm {code:Vec<Op>,initial:Vec<Value>,regs:Vec<Value>,budget:usize,timers:Vec<Timer>,timer_called:Vec<bool>,timer_kinds:Vec<TimerKind>,states:Vec<Stateful>,state_kinds:Vec<StatefulKind>,state_called:Vec<bool>}
+pub struct Vm {awl:AwlState,code:Vec<Op>,initial:Vec<Value>,regs:Vec<Value>,budget:usize,timers:Vec<Timer>,timer_called:Vec<bool>,timer_kinds:Vec<TimerKind>,states:Vec<Stateful>,state_kinds:Vec<StatefulKind>,state_called:Vec<bool>}
 fn scalar(v:&Value)->bool{match v{Value::String(_)=>false,Value::Real(x)=>x.is_finite(),Value::LReal(x)=>x.is_finite(),_=>true}}
 fn same(a:&Value,b:&Value)->bool{std::mem::discriminant(a)==std::mem::discriminant(b)}
 impl Vm {
@@ -46,7 +48,7 @@ impl Vm {
         if code.is_empty()||code.len()>100_000||initial.len()>100_000||budget==0||budget>1_000_000||initial.iter().any(|v|!scalar(v)){
             return Err("invalid VM resource limits or register type".into());
         }
-        let vm=Self{code,regs:initial.clone(),initial,budget,timers:timer_kinds.iter().copied().map(Timer::new).collect(),timer_called:vec![false;timer_kinds.len()],timer_kinds,states:state_kinds.iter().copied().map(Stateful::new).collect(),state_called:vec![false;state_kinds.len()],state_kinds};
+        let vm=Self{awl:AwlState::default(),code,regs:initial.clone(),initial,budget,timers:timer_kinds.iter().copied().map(Timer::new).collect(),timer_called:vec![false;timer_kinds.len()],timer_kinds,states:state_kinds.iter().copied().map(Stateful::new).collect(),state_called:vec![false;state_kinds.len()],state_kinds};
         for op in &vm.code{vm.validate(*op,memory)?;}
         Ok(vm)
     }
@@ -94,6 +96,7 @@ impl Vm {
             Op::Latch{instance,set,reset,q}=>{
                 if !matches!(self.kind(instance)?,StatefulKind::Sr|StatefulKind::Rs){return Err("latch instance mismatch".into());}self.bools(&[set,reset,q])
             },
+            Op::Awl(op)=>op.validate(m,&self.initial,self.code.len()),
             Op::Jump{target}=>self.target(target),
             Op::JumpFalse{cond,target}=>{self.types(cond,&Value::Bool(false))?;self.target(target)},
             Op::Halt=>Ok(()),
@@ -114,6 +117,7 @@ impl Vm {
     }
     /// Cooperative checkpoint before each instruction; no OS-level preemption.
     pub fn scan_checkpoint(&mut self,m:&mut Memory,elapsed:Duration,mut checkpoint:impl FnMut(&mut Memory)->Result<()>)->Result<()>{
+        self.awl=AwlState::default();
         self.regs.clone_from_slice(&self.initial);
         self.timer_called.fill(false);
         self.state_called.fill(false);
@@ -164,6 +168,7 @@ impl Vm {
                     let out=match self.take_state(instance)?{Stateful::Sr(t)=>t.scan(s,r),Stateful::Rs(t)=>t.scan(s,r),_=>return Err("latch mismatch".into())};
                     self.regs[q]=Value::Bool(out);
                 },
+                Op::Awl(op)=>{if let Some(target)=self.awl.execute(op,m,&mut self.regs)?{pc=target;}},
                 Op::Jump{target}=>pc=target,
                 Op::JumpFalse{cond,target}=>if self.regs[cond]==Value::Bool(false){pc=target;},
                 Op::Halt=>return Ok(()),
@@ -174,5 +179,5 @@ impl Vm {
 }
 impl Program for Vm{
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.scan_elapsed(m,elapsed)}
-    fn reset(&mut self)->Result<()>{self.regs.clone_from_slice(&self.initial);for (timer,kind) in self.timers.iter_mut().zip(&self.timer_kinds){*timer=Timer::new(*kind);}self.timer_called.fill(false);for (state,kind) in self.states.iter_mut().zip(&self.state_kinds){*state=Stateful::new(*kind);}self.state_called.fill(false);Ok(())}
+    fn reset(&mut self)->Result<()>{self.awl=AwlState::default();self.regs.clone_from_slice(&self.initial);for (timer,kind) in self.timers.iter_mut().zip(&self.timer_kinds){*timer=Timer::new(*kind);}self.timer_called.fill(false);for (state,kind) in self.states.iter_mut().zip(&self.state_kinds){*state=Stateful::new(*kind);}self.state_called.fill(false);Ok(())}
 }
