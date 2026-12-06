@@ -13,3 +13,5 @@ pub mod lad;
 
 pub mod exchange;
 pub mod modbus;
+
+pub mod serial;
