@@ -49,3 +49,40 @@ impl RtuWire for SerialWire{
   self.read_exact_until(&mut result[3..],deadline)?;Ok(result)
  }
 }
+
+/// Native serial slave loop: supported function frames are length delimited; malformed
+/// and foreign-unit packets are discarded. Owns the serial port on a worker thread.
+pub struct RtuServer{stop:std::sync::Arc<std::sync::atomic::AtomicBool>,handle:Option<std::thread::JoinHandle<()>>}
+impl RtuServer{
+ pub fn spawn(mut wire:SerialWire,mut slave:crate::modbus_server::Slave,baud:u32,bits:u8)->Result<Self>{
+  use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+  if !(1200..=1_000_000).contains(&baud)||!(10..=12).contains(&bits){return Err("invalid RTU timing".into());}
+  let gap=if baud>19200{Duration::from_micros(1750)}else{Duration::from_secs_f64(3.5*f64::from(bits)/f64::from(baud))};
+  let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+  let handle=std::thread::spawn(move||{
+   let mut frame=Vec::with_capacity(256);let mut last=Instant::now();
+   while !flag.load(Ordering::Acquire){
+    let _=slave.maintain();
+    if wire.port.set_timeout(Duration::from_millis(10)).is_err(){break;}
+    let mut chunk=[0;256];
+    match wire.port.read(&mut chunk){
+     Ok(n) if n>0=>{last=Instant::now();if frame.len()+n>256{frame.clear();continue;}frame.extend_from_slice(&chunk[..n]);},
+     Ok(_)=>{},
+     Err(e) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted|std::io::ErrorKind::WouldBlock)=>{},
+     Err(_)=>break,
+    }
+    if frame.len()<2{if last.elapsed()>Duration::from_millis(100){frame.clear();}continue;}
+    let expected=match frame[1]{1..=6=>Some(8),15|16 if frame.len()>=7=>Some(9+usize::from(frame[6])),15|16=>None,_ if last.elapsed()>=gap=>Some(frame.len()),_=>None};
+    if expected.is_some_and(|n|n>256){frame.clear();continue;}
+    if let Some(n)=expected.filter(|n|frame.len()>=*n){
+     let packet:Vec<_>=frame.drain(..n).collect();
+     if let Some(reply)=slave.rtu(&packet){
+      std::thread::sleep(gap.saturating_sub(last.elapsed()));
+      if wire.port.set_timeout(Duration::from_millis(200)).is_err()||wire.port.write_all(&reply).is_err(){break;}
+     }
+    }else if last.elapsed()>Duration::from_millis(100){frame.clear();}
+   }
+  });Ok(Self{stop,handle:Some(handle)})
+ }
+}
+impl Drop for RtuServer{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);if let Some(h)=self.handle.take(){let _=h.join();}}}

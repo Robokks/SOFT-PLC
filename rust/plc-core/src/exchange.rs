@@ -21,6 +21,7 @@ pub fn link(m:&Memory,inputs:Vec<TagId>,outputs:Vec<TagId>,policy:Failure,lease:
  Ok((ScanLink{shared:shared.clone(),inputs,outputs,zeros:zeros.clone(),policy,lease,seen:0,seen_failure:None,created:now,last_good:None,active:false},WorkerLink{shared,input_types:zeros}))
 }
 impl WorkerLink{
+ pub fn types(&self)->Result<(Vec<Value>,Vec<Value>)>{let out=self.shared.output.lock().map_err(|_|"output mailbox poisoned")?;Ok((self.input_types.clone(),out.values.iter().map(Value::zero).collect()))}
  pub fn epoch(&self)->u64{self.shared.epoch.load(Ordering::Acquire)}
  pub fn output(&self)->Result<Image>{
   let out=self.shared.output.lock().map_err(|_|"output mailbox poisoned")?;

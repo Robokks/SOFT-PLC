@@ -15,3 +15,5 @@ pub mod exchange;
 pub mod modbus;
 
 pub mod serial;
+
+pub mod modbus_server;
