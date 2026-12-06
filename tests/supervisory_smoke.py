@@ -20,6 +20,14 @@ def ports():
 def http(port,path="/"):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}",timeout=3) as r:
         return r.read()
+def value_only(variant):
+    # asyncua 1.1.8 set_value is an alias of write_value. Passing a bare
+    # Variant adds SourceTimestamp; an explicit DataValue bypasses that.
+    # Omit even the default Good status to send only the Value field.
+    data = ua.DataValue(Value=variant, StatusCode_=None)
+    assert ua.ua_binary.struct_to_binary(data)[0] == 0x01
+    return data
+
 async def test():
     port,hmi=ports()
     with tempfile.TemporaryDirectory() as tmp:
@@ -51,9 +59,9 @@ async def test():
                     assert len(children)>=len(p["tags"])
                     def node(name): return client.get_node(ua.NodeId("tag:"+name,ns))
                     assert await node("Start").read_value() is False
-                    await node("Start").write_value(ua.Variant(True,ua.VariantType.Boolean))
+                    await node("Start").set_value(value_only(ua.Variant(True,ua.VariantType.Boolean)))
                     for name,kind,typ,value in kinds:
-                        await node(name).write_value(ua.Variant(value,typ))
+                        await node(name).set_value(value_only(ua.Variant(value,typ)))
                     deadline=time.monotonic()+5
                     while not await node("Motor").read_value():
                         assert time.monotonic()<deadline
@@ -63,7 +71,7 @@ async def test():
                         assert await node(name).read_value()==value,(name,value)
                     for name,val in [("Motor",ua.Variant(False,ua.VariantType.Boolean)),("I16",ua.Variant("wrong",ua.VariantType.String)),("Text",ua.Variant("x"*255,ua.VariantType.String))]:
                         try:
-                            await node(name).write_value(val)
+                            await node(name).set_value(value_only(val))
                         except ua.UaStatusCodeError: pass
                         else: raise AssertionError("invalid write accepted: "+name)
                     data=json.loads(http(hmi,"/api/tags"))
@@ -75,7 +83,7 @@ async def test():
                     with socket.create_connection(("127.0.0.1",hmi),timeout=3) as s:
                         s.sendall(b"GET /api/tags HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
                         assert b"403 Forbidden" in s.recv(1024)
-                    await node("Stop").write_value(ua.Variant(True,ua.VariantType.Boolean))
+                    await node("Stop").set_value(value_only(ua.Variant(True,ua.VariantType.Boolean)))
                     deadline=time.monotonic()+5
                     while await node("Motor").read_value():
                         assert time.monotonic()<deadline
