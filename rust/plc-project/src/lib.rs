@@ -1,6 +1,8 @@
 use serde::{Serialize,Deserialize};
 use softplc_core::{memory::{Memory,Area,Address,Value,Result},mixed::{Body,Call,Language,MixedProgram},runtime::{Runtime,VirtualIo,State},scheduler::{Scheduler,Task,Config,Kind},tia::{TiaProject,TiaType},gx::{self,GxProject},sfc};
 use std::{fs,io::Read,path::Path,time::Duration,collections::HashSet};
+pub mod blocks;
+pub use blocks::{BlockDefinition,BlockKind,BlockField,FieldSection,NamedCall};
 pub const MAX_FILE:usize=16*1024*1024;
 pub type Cpu=Runtime<Scheduler,VirtualIo>;
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
@@ -38,8 +40,8 @@ pub enum ImportKind{TiaXml,TiaZip,GxXml,GxCsv}
 pub struct Import{pub kind:ImportKind,pub path:String,pub selected:String,pub instance_db:String,pub hex_xy:bool,pub timer_base_ms:u32}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Project{pub version:u32,pub name:String,pub tags:Vec<Tag>,pub obs:Vec<Ob>,pub import:Option<Import>}
-impl Default for Project{fn default()->Self{Self{version:1,name:"Motor interlock".into(),tags:vec![Tag::new("Start",Region::Input),Tag::new("Stop",Region::Input),Tag::new("Motor",Region::Output)],obs:vec![Ob::main()],import:None}}}
+pub struct Project{pub version:u32,pub name:String,pub tags:Vec<Tag>,pub obs:Vec<Ob>,pub import:Option<Import>,#[serde(default)]pub blocks:Vec<BlockDefinition>}
+impl Default for Project{fn default()->Self{Self{version:1,name:"Motor interlock".into(),tags:vec![Tag::new("Start",Region::Input),Tag::new("Stop",Region::Input),Tag::new("Motor",Region::Output)],obs:vec![Ob::main()],import:None,blocks:vec![]}}}
 pub fn read_limited(path:&Path)->Result<Vec<u8>>{let f=fs::File::open(path).map_err(|e|e.to_string())?;let mut b=Vec::new();f.take(MAX_FILE as u64+1).read_to_end(&mut b).map_err(|e|e.to_string())?;if b.len()>MAX_FILE{return Err("file size limit".into());}Ok(b)}
 impl Project{
  pub fn load(path:&Path)->Result<Self>{let p:Self=serde_json::from_slice(&read_limited(path)?).map_err(|e|e.to_string())?;p.validate()?;Ok(p)}
@@ -51,6 +53,8 @@ impl Project{
  fn validate(&self)->Result<()>{
   if self.version!=1||self.name.trim().is_empty()||self.name.len()>128||self.tags.len()>10000||self.obs.len()>64{return Err("invalid project version or limits".into());}
   let mut total=0usize;for o in &self.obs{if o.networks.len()>128{return Err("network limit".into());}for n in &o.networks{total=total.checked_add(n.source.len()).ok_or("source limit")?;if n.name.is_empty()||n.name.len()>128||n.source.len()>1_000_000||total>4_000_000{return Err("network source limit".into());}}}
+  blocks::validate(&self.blocks)?;
+  if self.import.is_some()&&!self.blocks.is_empty(){return Err("native blocks cannot be mixed with vendor import".into());}
   Ok(())
  }
  pub fn compile(&self)->Result<Cpu>{
@@ -61,14 +65,15 @@ impl Project{
   self.validate()?;
   if let Some(i)=&self.import{return i.compile_parts();}
   let mut m=Memory::default();for t in &self.tags{t.declare(&mut m).map_err(|e|format!("{}: {e}",t.name))?;}
+  let scope=m.clone();let mut linker=blocks::Linker::new(&self.blocks,&mut m)?;
   let mut tasks=Vec::new();let mut tick=60_000;let mut watchdog=1;
   for ob in &self.obs{
-   let mut calls=Vec::new();for n in &ob.networks{let b=compile_body(n.language,&n.source,&m).map_err(|e|format!("OB{} / {}: {e}",ob.number,n.name))?;calls.push(Call::network(&n.name,b,&m)?);}
+   let mut calls=Vec::new();for (index,n) in ob.networks.iter().enumerate(){calls.push(linker.network(n,&scope,&format!("OB{}.N{}",ob.number,index),0).map_err(|e|format!("OB{} / {}: {e}",ob.number,n.name))?);}
    let kind=match ob.kind{ObKind::Main=>Kind::Main,ObKind::Startup=>Kind::Startup,ObKind::Cyclic=>Kind::Cyclic};
    if kind!=Kind::Startup{tick=tick.min(ob.period_ms);}watchdog=watchdog.max(ob.watchdog_ms);
    tasks.push(Task::mixed(Config{ob:ob.number,kind,period:ms(ob.period_ms),priority:ob.priority,watchdog:ms(ob.watchdog_ms)},MixedProgram::new(calls)?));
   }
-  Ok((m,Scheduler::new(tasks)?,ms(tick),ms(watchdog)))
+  drop(linker);Ok((m,Scheduler::new(tasks)?,ms(tick),ms(watchdog)))
  }
 }
 fn ms(n:u64)->Duration{Duration::from_millis(n)}

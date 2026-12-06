@@ -123,3 +123,38 @@ Editor caps rendering/additions to 256 elements per collection and nested
 LAD display depth 16; source editor remains available for larger projects.
 Tests exercise actual PLC runtime and editor serialization, wire/arc mutations,
 P/N history and worker overlay. Linux GUI smoke visits all three graph tabs.
+
+## Item 3A — first-class native FC/FB definitions and static cross-language linking
+
+Project JSON version 1 adds optional `blocks` (default empty for old projects).
+Each definition has name, kind FC/FB, language ST/LAD/FBD/SFC/STL/IL, typed
+fields (Input/Output/Static/Temp), and ordinary compiler source. Studio FC/FB
+tab edits the table, field list, and text or graphical bodies. Graphical LAD
+and FBD tabs insert named call entries and edit explicit tag bindings.
+Example call rung/network (one entry of a LAD/FBD JSON source array):
+
+    {"call":{"block":"MotorControl","instance_db":42,
+             "inputs":{"In":"Start"},"outputs":{"Out":"Motor"}}}
+
+Block names are case-insensitively resolved at Build; field names are exact.
+Every input is required, outputs may be omitted. Native definitions compile
+only when reachable from an OB. FBs own unique symbolic instance DBs (explicit
+1..65535 or deterministic automatic allocation starting at 10000); no raw DB
+byte layout is synthesized. FC fields and FB Temp fields initialize each call.
+FB persistent fields survive calls and reset with CPU reset. Existing VM/SFC
+instruction state belongs to its compiled call site, including FC bodies;
+this is not a full IEC stateless-function conformance claim. Body scope exposes
+only declared fields, with input fields read-only. IL uses canonical MELSEC
+device names for field identifiers. Explicit pin transfers use existing typed
+mixed-language calls. Nested named calls are supported, recursion and reused
+DB ownership rejected globally. No source rewrite or second interpreter.
+Call entries execute unconditionally at rung/network boundaries in source
+order. Adjacent ordinary networks compile as before. Arbitrary conditional
+calls embedded inside LAD branches, FBD wires crossing a named block node,
+source-level ST/STL/IL CALL syntax, SFC action calls, IN_OUT/reference types,
+shared instance DB invocations and user-defined block returns are not yet
+implemented. No vendor import linking change. Tests cover both graphical
+callers, six callee languages, both kinds (24 combinations), isolated DBs,
+FC/FB Temp behavior, nested calls, ordering, invalid bindings and project
+roundtrip. Linux GUI smoke includes the FC/FB editor. This is an initial
+native linker increment, not complete IEC or vendor compatibility.

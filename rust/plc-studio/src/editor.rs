@@ -19,8 +19,8 @@ pub fn parse(n:&Network)->Result<J,String>{
  fn objects(a:&J)->bool{a.as_array().is_some_and(|v|v.iter().all(J::is_object))}
  fn series(a:&J,depth:usize)->bool{depth<=32&&a.as_array().is_some_and(|a|a.iter().all(|v|v.is_object()&&v.get("series").is_none_or(|x|series(x,depth+1))&&v.get("parallel").is_none_or(|x|x.as_array().is_some_and(|r|r.iter().all(|b|series(b,depth+1))))))}
  let valid=match n.language{
- Lang::LAD=>v.as_array().is_some_and(|a|a.iter().all(|n|n.is_object()&&n["branches"].as_array().is_some_and(|b|b.iter().all(|r|series(r,0)))&&n.get("coils").is_none_or(objects))),
- Lang::FBD=>v.as_array().is_some_and(|a|a.iter().all(|n|n.is_object()&&objects(&n["nodes"])&&objects(&n["wires"]))),
+ Lang::LAD=>v.as_array().is_some_and(|a|a.iter().all(|n|n.is_object()&&(n.get("call").is_some_and(|c|c.is_object())||n["branches"].as_array().is_some_and(|b|b.iter().all(|r|series(r,0)))&&n.get("coils").is_none_or(objects)))),
+ Lang::FBD=>v.as_array().is_some_and(|a|a.iter().all(|n|n.is_object()&&(n.get("call").is_some_and(|c|c.is_object())||objects(&n["nodes"])&&objects(&n["wires"])))),
  Lang::SFC=>v.is_object()&&objects(&v["steps"])&&objects(&v["transitions"])&&objects(&v["actions"])&&v["steps"].as_array().unwrap().iter().all(|s|objects(&s["actions"]))&&v["transitions"].as_array().unwrap().iter().all(|t|t["guard"].is_object()&&t["from"].is_array()&&t["to"].is_array())&&v["actions"].as_array().unwrap().iter().all(|a|a["body"].is_null()||a["body"].is_object()),
  _=>false};
  if valid{Ok(v)}else{Err("Invalid graphical source shape; repair in Program source editor".into())}

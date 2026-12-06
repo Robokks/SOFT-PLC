@@ -1,13 +1,14 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
 mod graph_ui;
+mod block_ui;
 use eframe::egui::{self,Color32,RichText};
-use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported},worker::{Worker,Command,Snapshot}};
+use softplc_studio::{project::{Project,Tag,Region,Ob,ObKind,Network,Lang,Import,ImportKind,Imported,BlockKind,BlockField,FieldSection},worker::{Worker,Command,Snapshot}};
 use softplc_core::runtime::State;
 use std::{path::Path,time::Duration};
-struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32,io_enabled:bool,io_path:String,allow_external:bool,graph:graph_ui::Editor}
-#[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics,Communication,Lad,Fbd,Sfc}
+struct Studio{project:Project,worker:Worker,path:String,ob:usize,net:usize,tab:Tab,dirty:bool,notice:String,filter:String,input_name:String,input_value:String,imported:Option<Imported>,smoke:bool,frames:u32,core:Option<usize>,realtime:bool,fifo_priority:i32,io_enabled:bool,io_path:String,allow_external:bool,graph:graph_ui::Editor,block_index:usize,block_graph:graph_ui::Editor,block_visual:bool}
+#[derive(Clone,Copy,PartialEq,Eq)]enum Tab{Program,Tags,Import,Watch,Diagnostics,Communication,Lad,Fbd,Sfc,Blocks}
 impl Studio{
- fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0,core:None,realtime:false,fifo_priority:1,io_enabled:false,io_path:String::new(),allow_external:false,graph:graph_ui::Editor::default()}}
+ fn new(smoke:bool)->Self{Self{project:Project::default(),worker:Worker::new(),path:"project.softplc.json".into(),ob:0,net:0,tab:Tab::Program,dirty:true,notice:String::new(),filter:String::new(),input_name:String::new(),input_value:"TRUE".into(),imported:None,smoke,frames:0,core:None,realtime:false,fifo_priority:1,io_enabled:false,io_path:String::new(),allow_external:false,graph:graph_ui::Editor::default(),block_index:0,block_graph:graph_ui::Editor::default(),block_visual:true}}
  fn command(&mut self,c:Command){if let Err(e)=self.worker.send(c){self.notice=e;}}
  fn changed(&mut self){self.dirty=true;self.imported=None;self.allow_external=false;}
  fn file_result(&mut self,r:Result<(),String>,success:&str){self.notice=r.err().unwrap_or_else(||success.into());}
@@ -47,6 +48,8 @@ impl Studio{
    }
    if let Some((i,j))=choice{self.ob=i;self.net=j;self.tab=match self.project.obs[i].networks[j].language{Lang::LAD=>Tab::Lad,Lang::FBD=>Tab::Fbd,Lang::SFC=>Tab::Sfc,_=>Tab::Program};}
    if ui.add_enabled(!running,egui::Button::new("+ OB")).clicked(){let mut o=Ob::main();o.kind=ObKind::Cyclic;o.number=(2..=65535).find(|n|!self.project.obs.iter().any(|o|o.number==*n)).unwrap_or(65535);self.project.obs.push(o);self.ob=self.project.obs.len()-1;self.net=0;self.dirty=true;}
+   ui.separator();ui.selectable_value(&mut self.tab,Tab::Blocks,"FC / FB block table");
+   for(i,b)in self.project.blocks.iter().enumerate(){if ui.selectable_label(self.tab==Tab::Blocks&&self.block_index==i,format!("{:?} {} · {:?}",b.kind,b.name,b.language)).clicked(){self.tab=Tab::Blocks;self.block_index=i;}}
    ui.separator();ui.label("Data blocks / variables");
    let mut dbs:Vec<_>=self.project.tags.iter().filter(|t|t.region==Region::DB).map(|t|t.db).collect();dbs.sort_unstable();dbs.dedup();
    for db in dbs{ui.label(format!("DB{db}"));}
@@ -97,8 +100,58 @@ impl Studio{
   let Some((i,j,_))=options.get(sel)else{ui.label("No networks of this language. Add one in STOP.");return;};self.ob=*i;self.net=*j;
   let scope=format!("{}:{}:{:?}",self.ob,self.net,lang);
   let n=&mut self.project.obs[self.ob].networks[self.net];let before=n.source.clone();
-  self.graph.show(ui,n,&self.project.tags,s,!self.dirty,editable,scope);
+  self.graph.show(ui,n,&self.project.tags,&self.project.blocks,s,!self.dirty,editable,scope);
   self.dirty|=n.source!=before;
+ }
+ fn blocks(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+  if self.project.import.is_some(){ui.label("Imported blocks are read-only.");return;}
+  let editable=s.state!=State::Run;
+  ui.heading("Native FC / FB engineering");
+  ui.label("Named blocks compile in their own typed scope. Add named call networks in LAD or FBD to bind inputs/outputs.");
+  ui.horizontal(|ui|{
+   for kind in [BlockKind::FC,BlockKind::FB]{if ui.add_enabled(editable&&self.project.blocks.len()<256,egui::Button::new(format!("+ {kind:?}"))).clicked(){
+    let name=(1..=10000).map(|i|format!("{kind:?}_{i}")).find(|n|!self.project.blocks.iter().any(|b|b.name.eq_ignore_ascii_case(n))).unwrap_or_else(||"Block".into());
+    self.project.blocks.push(block_ui::default_definition(name,kind));self.block_index=self.project.blocks.len()-1;self.dirty=true;self.block_graph=graph_ui::Editor::default();
+   }}
+  });
+  if self.project.blocks.is_empty(){return;}self.block_index=self.block_index.min(self.project.blocks.len()-1);
+  let mut delete=false;
+  ui.horizontal(|ui|{
+   egui::ComboBox::from_id_salt("block_select").selected_text(&self.project.blocks[self.block_index].name).show_ui(ui,|ui|{for(i,b)in self.project.blocks.iter().enumerate(){ui.selectable_value(&mut self.block_index,i,format!("{:?} {}",b.kind,b.name));}});
+   if ui.add_enabled(editable,egui::Button::new("Delete selected definition")).clicked(){delete=true;}
+  });
+  if delete{self.project.blocks.remove(self.block_index);self.block_index=0;self.dirty=true;return;}
+  let defs=self.project.blocks.clone();let b=&mut self.project.blocks[self.block_index];
+  let old=b.clone();
+  egui::ScrollArea::both().show(ui,|ui|{
+   ui.add_enabled_ui(editable,|ui|{
+    ui.horizontal_wrapped(|ui|{ui.label("Name");ui.text_edit_singleline(&mut b.name);
+     egui::ComboBox::from_id_salt("kind").selected_text(format!("{:?}",b.kind)).show_ui(ui,|ui|{for k in [BlockKind::FC,BlockKind::FB]{ui.selectable_value(&mut b.kind,k,format!("{k:?}"));}});
+     egui::ComboBox::from_id_salt("language").selected_text(format!("{:?}",b.language)).show_ui(ui,|ui|{for l in Lang::ALL{ui.selectable_value(&mut b.language,l,format!("{l:?}"));}});
+    });
+    ui.label("Renaming/deleting a block or pin may invalidate call bindings; Build reports errors. IL fields use MELSEC device names (e.g. M0, M1).");
+    if ui.button("+ Field").clicked()&&b.fields.len()<128{let n=(1..=10000).map(|i|format!("Pin{i}")).find(|n|!b.fields.iter().any(|f|f.name==*n)).unwrap_or_default();b.fields.push(BlockField{name:n,section:FieldSection::Input,datatype:"BOOL".into(),initial:"FALSE".into()});}
+    let mut remove=None;
+    egui::Grid::new("block_fields").striped(true).show(ui,|ui|{
+     for h in ["Field","Section","Type","Initial",""]{ui.strong(h);}ui.end_row();
+     for(i,f)in b.fields.iter_mut().enumerate(){ui.push_id(i,|ui|{
+      ui.text_edit_singleline(&mut f.name);
+      egui::ComboBox::from_id_salt("section").selected_text(format!("{:?}",f.section)).show_ui(ui,|ui|{for k in [FieldSection::Input,FieldSection::Output,FieldSection::Static,FieldSection::Temp]{if k!=FieldSection::Static||b.kind==BlockKind::FB{ui.selectable_value(&mut f.section,k,format!("{k:?}"));}}});
+      ui.text_edit_singleline(&mut f.datatype);ui.text_edit_singleline(&mut f.initial);
+      if ui.small_button("Delete").clicked(){remove=Some(i);}ui.end_row();
+     });}
+    });if let Some(i)=remove{b.fields.remove(i);}
+    if ui.button("Replace body with input/output example").clicked(){
+     if let(Some(a),Some(z))=(b.fields.iter().find(|f|f.section==FieldSection::Input),b.fields.iter().find(|f|f.section==FieldSection::Output)){b.source=block_ui::sample(b.language,&a.name,&z.name);}
+    }
+   });
+   ui.checkbox(&mut self.block_visual,"Graphical body editor");
+   if self.block_visual&&matches!(b.language,Lang::LAD|Lang::FBD|Lang::SFC){
+    let tags=block_ui::fields_as_tags(b);
+    let mut n=Network{name:b.name.clone(),language:b.language,source:b.source.clone()};
+    self.block_graph.show(ui,&mut n,&tags,&defs,s,false,editable,format!("block:{}:{:?}",self.block_index,b.language));if editable{b.source=n.source;}
+   }else{ui.add_enabled_ui(editable,|ui|{ui.add(egui::TextEdit::multiline(&mut b.source).code_editor().desired_rows(15).desired_width(f32::INFINITY));});}
+  });self.dirty|=*b!=old;
  }
  fn tags(&mut self,ui:&mut egui::Ui){
   ui.heading("PLC tag definitions");ui.label("Blank offset = symbolic storage. DB number and explicit offsets are validated at Build.");
@@ -179,8 +232,8 @@ impl eframe::App for Studio{
   egui::SidePanel::left("explorer").resizable(true).default_width(235.0).show(ctx,|ui|self.explorer(ui,s.state==State::Run));
   egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(&s.message);if !self.notice.is_empty(){ui.separator();ui.label(&self.notice);}ui.separator();ui.label(format!("Scans {} | last {} us",s.cycles,s.scan_us));});});
   egui::CentralPanel::default().show(ctx,|ui|{
-   ui.horizontal_wrapped(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics"),(Tab::Communication,"Communication"),(Tab::Lad,"LAD"),(Tab::Fbd,"FBD"),(Tab::Sfc,"SFC")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
-   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Communication=>self.communication(ui,&s),Tab::Lad=>self.graphical(ui,&s,Lang::LAD),Tab::Fbd=>self.graphical(ui,&s,Lang::FBD),Tab::Sfc=>self.graphical(ui,&s,Lang::SFC),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Scan us — last {} | min {} | mean {} | max {}",s.scan_us,s.min_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_us,s.max_us));
+   ui.horizontal_wrapped(|ui|{for(t,n)in [(Tab::Program,"Program"),(Tab::Tags,"Tags"),(Tab::Import,"Import"),(Tab::Watch,"Watch"),(Tab::Diagnostics,"Diagnostics"),(Tab::Communication,"Communication"),(Tab::Lad,"LAD"),(Tab::Fbd,"FBD"),(Tab::Sfc,"SFC"),(Tab::Blocks,"FC / FB")]{ui.selectable_value(&mut self.tab,t,n);}});ui.separator();
+   match self.tab{Tab::Program=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.program(ui));},Tab::Tags=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.tags(ui));},Tab::Import=>{ui.add_enabled_ui(s.state!=State::Run,|ui|self.import(ui));},Tab::Watch=>self.watch(ui,&s),Tab::Communication=>self.communication(ui,&s),Tab::Lad=>self.graphical(ui,&s,Lang::LAD),Tab::Fbd=>self.graphical(ui,&s,Lang::FBD),Tab::Sfc=>self.graphical(ui,&s,Lang::SFC),Tab::Blocks=>self.blocks(ui,&s),Tab::Diagnostics=>{ui.heading("CPU diagnostics");ui.label(format!("State: {:?} | cycles: {}",s.state,s.cycles));ui.label(format!("Scan us — last {} | min {} | mean {} | max {}",s.scan_us,s.min_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_us,s.max_us));
     ui.label(format!("Wake lateness us — last {} | min {} | mean {} | max {}",s.jitter_us,s.min_jitter_us.map(|x|x.to_string()).unwrap_or_else(||"—".into()),s.mean_jitter_us,s.max_jitter_us));
     ui.label(format!("Wake samples {} | execution overruns {} | missed releases {} | coalescing events {}",s.wake_samples,s.overruns,s.missed_releases,s.resyncs));
     ui.separator();ui.heading("Scan thread scheduling");
@@ -197,7 +250,7 @@ impl eframe::App for Studio{
      if ui.button("Apply for next RUN").clicked(){self.command(Command::Configure(softplc_platform::Config{core:self.core,realtime:self.realtime,fifo_priority:self.fifo_priority}));}
     });if let Some(f)=&s.fault{ui.colored_label(Color32::LIGHT_RED,f);}ui.separator();ui.label(if s.connected{"Communication: configured native workers; see Communication tab for mailbox status."}else{"Communication: disconnected — offline simulation."});}}
   });
-  if self.smoke{self.frames+=1;match self.frames{1|2|3=>{let l=[Lang::LAD,Lang::FBD,Lang::SFC][(self.frames-1)as usize];self.project.obs[0].networks[0].language=l;self.project.obs[0].networks[0].source=softplc_studio::editor::sample(l).to_string();self.tab=[Tab::Lad,Tab::Fbd,Tab::Sfc][(self.frames-1)as usize];},4=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),_=>{}}ctx.request_repaint();}
+  if self.smoke{self.frames+=1;match self.frames{1|2|3=>{let l=[Lang::LAD,Lang::FBD,Lang::SFC][(self.frames-1)as usize];self.project.obs[0].networks[0].language=l;self.project.obs[0].networks[0].source=softplc_studio::editor::sample(l).to_string();self.tab=[Tab::Lad,Tab::Fbd,Tab::Sfc][(self.frames-1)as usize];},4=>{self.project.blocks.push(block_ui::default_definition("ExampleFB".into(),BlockKind::FB));self.tab=Tab::Blocks;},5=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),_=>{}}ctx.request_repaint();}
  }
 }
 fn example(l:Lang)->&'static str{match l{

@@ -1,7 +1,7 @@
 //! Native graphical editors; the editable document is the compiler source.
 use eframe::egui::{self,Color32,Pos2,Rect,Vec2,Stroke,FontId,Align2,Sense};
 use serde_json::{Value as J,json};
-use softplc_studio::{editor as e,project::{Network,Lang,Tag},worker::Snapshot};
+use softplc_studio::{editor as e,project::{Network,Lang,Tag,BlockDefinition},worker::Snapshot};
 use std::collections::HashMap;
 fn strv<'a>(v:&'a J,k:&str)->&'a str{v[k].as_str().unwrap_or("")}
 fn kind(v:&J)->String{if v.get("parallel").is_some(){"Parallel".into()}else if v.get("series").is_some(){"Series".into()}else{v["kind"].as_str().unwrap_or(if v["nc"].as_bool()==Some(true){"NC"}else{"NO"}).to_ascii_uppercase()}}
@@ -45,7 +45,7 @@ fn default_tag(tags:&[Tag],output:bool)->&str{tags.iter().find(|t|if output{matc
 #[derive(Default)]
 pub struct Editor{scope:String,index:usize,lad_add:String,fbd_add:String,selection:Option<String>,pending:Option<(String,String)>,positions:HashMap<String,Vec2>,sfc_pending:Option<(bool,usize)>,notice:String,undo:Vec<String>}
 impl Editor{
- pub fn show(&mut self,ui:&mut egui::Ui,n:&mut Network,tags:&[Tag],snapshot:&Snapshot,matching:bool,editable:bool,scope:String){
+ pub fn show(&mut self,ui:&mut egui::Ui,n:&mut Network,tags:&[Tag],blocks:&[BlockDefinition],snapshot:&Snapshot,matching:bool,editable:bool,scope:String){
   if self.scope!=scope{*self=Self{scope,..Default::default()};}
   let o=e::Overlay::new(snapshot,matching);
   ui.horizontal_wrapped(|ui|{ui.heading(format!("{:?} · {}",n.language,n.name));ui.label(if editable{"Edit in STOP"}else{"Read-only live view"});if !matching{ui.label("Build required for live values");}
@@ -55,21 +55,23 @@ impl Editor{
   let mut v=match e::parse(n){Ok(v)=>v,Err(err)=>{ui.colored_label(Color32::LIGHT_RED,err);if button(ui,editable,"Initialize example"){self.undo.push(n.source.clone());let _=e::save(n,&e::sample(n.language));}return;}};
   let old=v.clone();
   egui::ScrollArea::both().auto_shrink([false,false]).show(ui,|ui|{
-   match n.language{Lang::LAD=>self.ladder(ui,&mut v,tags,&o,editable),Lang::FBD=>self.fbd(ui,&mut v,tags,&o,editable),Lang::SFC=>self.sfc(ui,&mut v,tags,&o,editable),_=>{}}
+   match n.language{Lang::LAD=>self.ladder(ui,&mut v,tags,blocks,&o,editable),Lang::FBD=>self.fbd(ui,&mut v,tags,blocks,&o,editable),Lang::SFC=>self.sfc(ui,&mut v,tags,&o,editable),_=>{}}
   });
   if editable&&v!=old{let before=n.source.clone();match e::save(n,&v){Ok(())=>{self.undo.push(before);while self.undo.len()>16||self.undo.iter().map(String::len).sum::<usize>()>4_000_000{self.undo.remove(0);}},Err(err)=>self.notice=err}}
  }
- fn network<'a>(&mut self,ui:&mut egui::Ui,v:&'a mut J,editable:bool,lad:bool)->Option<&'a mut J>{
+ fn network<'a>(&mut self,ui:&mut egui::Ui,v:&'a mut J,blocks:&[BlockDefinition],editable:bool,lad:bool)->Option<&'a mut J>{
   let a=v.as_array_mut()?;ui.horizontal(|ui|{
    if button(ui,editable&&a.len()<e::LIMIT,"+ Network"){a.push(if lad{json!({"branches":[[]],"coils":[]})}else{json!({"nodes":[],"wires":[]})});self.index=a.len()-1;self.positions.clear();self.pending=None;}
+   if button(ui,editable&&!blocks.is_empty()&&a.len()<e::LIMIT,"+ Named FC/FB call"){a.push(json!({"call":crate::block_ui::new_call(&blocks[0])}));self.index=a.len()-1;self.pending=None;self.selection=None;self.positions.clear();}
    if a.is_empty(){return;}self.index=self.index.min(a.len()-1);
-   let old=self.index;egui::ComboBox::from_id_salt("network").selected_text(format!("Network {}",self.index+1)).show_ui(ui,|ui|{for i in 0..a.len(){ui.selectable_value(&mut self.index,i,format!("Network {}",i+1));}});
+   let old=self.index;egui::ComboBox::from_id_salt("network").selected_text(format!("Network {}",self.index+1)).show_ui(ui,|ui|{for i in 0..a.len(){ui.selectable_value(&mut self.index,i,if let Some(c)=a[i]["call"]["block"].as_str(){format!("{} · CALL {c}",i+1)}else{format!("Network {}",i+1)});}});
    if old!=self.index{self.positions.clear();self.pending=None;self.selection=None;}
    if button(ui,editable&&a.len()>1,"Delete network"){a.remove(self.index);self.index=self.index.min(a.len()-1);self.positions.clear();self.pending=None;self.selection=None;}
   });a.get_mut(self.index)
  }
- fn ladder(&mut self,ui:&mut egui::Ui,v:&mut J,tags:&[Tag],o:&e::Overlay<'_>,editable:bool){
-  let Some(net)=self.network(ui,v,editable,true)else{return;};
+ fn ladder(&mut self,ui:&mut egui::Ui,v:&mut J,tags:&[Tag],blocks:&[BlockDefinition],o:&e::Overlay<'_>,editable:bool){
+  let Some(net)=self.network(ui,v,blocks,editable,true)else{return;};
+  if net.get("call").is_some(){crate::block_ui::call(ui,net,blocks,tags,o,editable);return;}
   ui.label("Left rail → series elements → joined branches → parallel coils. Click an element to edit its properties.");
   let Some(branches)=net["branches"].as_array_mut()else{ui.label("Invalid branches");return;};
   if button(ui,editable&&branches.len()<32,"+ Parallel branch"){branches.push(json!([]));}
@@ -120,8 +122,9 @@ impl Editor{
   if let Some(i)=remove{items.remove(i);}else if let Some((a,b))=reorder{if b<items.len(){items.swap(a,b);}}
   ui.add_enabled_ui(editable,|ui|{ui.horizontal(|ui|{choose(ui,"lad_palette",&mut self.lad_add,e::LAD_KINDS);if button(ui,items.len()<e::LIMIT,"+ Element"){items.push(e::ladder_element(&self.lad_add,default_tag(tags,false)));}});});
  }
- fn fbd(&mut self,ui:&mut egui::Ui,v:&mut J,tags:&[Tag],o:&e::Overlay<'_>,editable:bool){
-  let Some(net)=self.network(ui,v,editable,false)else{return;};
+ fn fbd(&mut self,ui:&mut egui::Ui,v:&mut J,tags:&[Tag],blocks:&[BlockDefinition],o:&e::Overlay<'_>,editable:bool){
+  let Some(net)=self.network(ui,v,blocks,editable,false)else{return;};
+  if net.get("call").is_some(){crate::block_ui::call(ui,net,blocks,tags,o,editable);return;}
   if self.fbd_add.is_empty(){self.fbd_add="AND".into();}
   ui.add_enabled_ui(editable,|ui|{ui.horizontal(|ui|{
    choose(ui,"fbd_palette",&mut self.fbd_add,e::FBD_KINDS);

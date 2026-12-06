@@ -77,6 +77,10 @@ impl Call{
  pub fn fb(name:&str,db:u32,body:Body,ports:Ports,m:&Memory)->Result<Self>{
   Self::build(name,Kind::Fb{db},body,vec![],ports,m)
  }
+ /// FB temporary fields are separate from instance DB and reset per entry.
+ pub fn fb_with_temps(name:&str,db:u32,body:Body,temps:Vec<(TagId,Value)>,ports:Ports,m:&Memory)->Result<Self>{
+  Self::build(name,Kind::Fb{db},body,temps,ports,m)
+ }
  fn build(name:&str,kind:Kind,body:Body,locals:Vec<(TagId,Value)>,ports:Ports,m:&Memory)->Result<Self>{
   if name.is_empty()||name.len()>128||locals.len()>MAX_PORTS{return Err("invalid mixed block name or local count".into());}
   let mut local_ids=HashSet::new();

@@ -62,6 +62,18 @@ impl Memory {
         self.tags.push(Tag{name:name.into(),value:initial.clone(),initial,area,address});
         self.names.insert(name.into(),id);Ok(id)
     }
+    /// Build-time symbolic scope for a compiled block. IDs are unchanged so
+    /// generated VM instructions address the original runtime memory. Only
+    /// explicitly supplied names are visible; input fields are read-only
+    /// during compilation. Never execute against this temporary view.
+    pub fn compile_scope(&self,fields:&[(String,TagId,bool)])->Result<Self>{
+        let mut scoped=self.clone();scoped.names.clear();scoped.addresses.clear();scoped.occupied.clear();
+        for (name,id,readonly) in fields{
+            let t=scoped.tags.get_mut(*id).ok_or("invalid scoped tag")?;
+            if name.is_empty()||scoped.names.insert(name.clone(),*id).is_some(){return Err("duplicate scoped tag".into());}
+            if *readonly{t.area=Area::Input;}
+        }Ok(scoped)
+    }
     /// PLC code cannot overwrite the input image or runtime-owned cycle time.
     pub fn tag_area(&self,id:TagId)->Result<Area>{Ok(self.tags.get(id).ok_or("invalid tag")?.area)}
     pub fn is_input(&self,id:TagId)->Result<bool>{Ok(self.tags.get(id).ok_or("invalid tag")?.area==Area::Input)}
