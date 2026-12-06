@@ -20,5 +20,39 @@ fn main(){
  assert_eq!(r.memory().read(r.memory().find("DB1.Flag").unwrap()).unwrap(),&Value::Bool(true));
  r.stop().unwrap();println!("run={},{},{}",get(&r,"DB1.Startups"),get(&r,"DB1.Order"),r.state()==State::Stop);
  assert_eq!(r.memory().read(r.memory().find("Motor").unwrap()).unwrap(),&Value::Bool(false));
+ r.start().unwrap();r.tick().unwrap();r.stop().unwrap();println!("restart={}",get(&r,"DB1.Startups"));
  r.reset().unwrap();println!("reset={},{}",get(&r,"DB1.A"),get(&r,"DB1.Order"));
+ preemption();fault(false);fault(true);
 }
+fn memory()->Memory{
+ let mut m=Memory::default();
+ m.declare("DB1.A",Area::Db(1),None,Value::DInt(0)).unwrap();
+ m.declare("DB1.Flag",Area::Db(1),None,Value::Bool(false)).unwrap();
+ m.declare("DB1.Order",Area::Db(1),None,Value::DInt(0)).unwrap();
+ m.declare("Motor",Area::Output,None,Value::Bool(false)).unwrap();m
+}
+fn bool_tag(r:&Runtime<Scheduler,VirtualIo>,n:&str)->bool{r.memory().read(r.memory().find(n).unwrap()).unwrap()==&Value::Bool(true)}
+fn preemption(){
+ let m=memory();
+ let tasks=vec![
+  task(&m,1,Kind::Main,100,1,"WHILE NOT DB1.Flag DO DB1.A := DB1.A + 1; END_WHILE; DB1.Order := 7;"),
+  task(&m,35,Kind::Cyclic,2,12,"IF DB1.A > 0 THEN DB1.Flag := TRUE; END_IF;")];
+ let mut r=Runtime::new(m,Scheduler::new(tasks).unwrap(),VirtualIo,ms(1),ms(1000)).unwrap();
+ r.start().unwrap();r.tick().unwrap();
+ assert_eq!(r.state(),State::Run);
+ assert!(get(&r,"DB1.A")>0);assert!(bool_tag(&r,"DB1.Flag"));assert_eq!(get(&r,"DB1.Order"),7);
+ println!("preemption={},{},{}",get(&r,"DB1.A")>0,bool_tag(&r,"DB1.Flag"),get(&r,"DB1.Order"));
+ r.stop().unwrap();
+}
+fn fault(watchdog:bool){
+ let m=memory();let source=if watchdog{"Motor := TRUE; WHILE TRUE DO DB1.A := DB1.A + 1; END_WHILE;"}else{"Motor := TRUE; DB1.A := 1 / DB1.A;"};
+ let mut cfg=Config{ob:1,kind:Kind::Main,period:ms(10),priority:1,watchdog:ms(1000)};
+ if watchdog{cfg.watchdog=ms(1);}
+ let vm=st::compile(source,&m,1_000_000).unwrap();
+ let mut r=Runtime::new(m,Scheduler::new(vec![Task::compiled(cfg,vm)]).unwrap(),VirtualIo,ms(1),ms(1000)).unwrap();
+ r.start().unwrap();assert!(r.tick().is_err());
+ let matched=if watchdog{r.fault().unwrap().contains("watchdog")}else{r.fault().unwrap().contains("zero")};
+ println!("{}={},{},{},{}",if watchdog{"watchdog"}else{"fault"},r.state()==State::Fault,!bool_tag(&r,"Motor"),matched,r.start().is_err());
+ r.reset().unwrap();assert_eq!(r.state(),State::Stop);assert_eq!(get(&r,"DB1.A"),0);
+}
+
