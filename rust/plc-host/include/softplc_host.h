@@ -26,6 +26,7 @@ enum { SPL_STOP=0, SPL_RUN=1, SPL_FAULT=2 };
  * No ownership is transferred. Handles are not pointers. */
 SPL_API uint32_t SPL_CALL softplc_abi_version(void);
 SPL_API int32_t SPL_CALL softplc_create(const uint8_t *path,uint32_t len,softplc_handle *out);
+SPL_API int32_t SPL_CALL softplc_create_connected(const uint8_t *path,uint32_t len,const uint8_t *config,uint32_t config_len,uint32_t allow_external,softplc_handle *out);
 SPL_API int32_t SPL_CALL softplc_destroy(softplc_handle h);
 SPL_API int32_t SPL_CALL softplc_start(softplc_handle h);
 SPL_API int32_t SPL_CALL softplc_stop(softplc_handle h);

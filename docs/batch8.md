@@ -71,3 +71,7 @@ Still open for Item 1: connected DLL API with explicit arming and lifecycle,
 Studio connection editor and online diagnostics, aggregate link health and
 startup readiness gating, serial port commissioning, secure end-to-end
 configuration test, communication interruption/endurance and package retest.
+
+## Item 1B — connected DLL entry point
+
+The additive softplc_create_connected export accepts project and I/O config UTF-8 paths and an explicit 0/1 external permission. Existing ABI version and offline exports are unchanged. Caller drives softplc_scan at the configured cadence; no autonomous scan thread is started. Connected handles reject all host input writes and STEP. Diagnostics include configured endpoint metadata, not measured link health. Destroy removes the handle before waiting for worker shutdown; STOP retains workers for restart. Do not unload the DLL with live handles. Create is a configuration operation and may block other registry calls; do not create during a time-critical scan. Physical output disable remains best effort. LabVIEW CLFN hardware validation remains outstanding.
