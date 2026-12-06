@@ -1,7 +1,7 @@
 """Independent asyncua client exercises real released runtime over TCP.
 Python is CI-only; the deployed EXE has no Python dependency."""
 import asyncio
-import http.client
+from http.client import HTTPResponse
 import json
 import pathlib
 import socket
@@ -24,7 +24,7 @@ def http(port,path="/"):
 def assert_forbidden(port, request, expected_body):
     with socket.create_connection(("127.0.0.1",port),timeout=3) as sock:
         sock.sendall(request)
-        response=http.client.HTTPResponse(sock)
+        response=HTTPResponse(sock)
         try:
             response.begin()
             body=response.read()
