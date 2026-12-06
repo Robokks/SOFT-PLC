@@ -36,6 +36,25 @@ def encode_frame(frame):
 def decode_frame(data):
     if len(data) > MAX_FRAME:
         raise ProjectError('I/O frame exceeds 64 KiB')
+    # Bound nesting before the JSON decoder: recursion limits vary by Python build.
+    depth, quoted, escaped = 0, False, False
+    for byte in data:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == 92:
+                escaped = True
+            elif byte == 34:
+                quoted = False
+        elif byte == 34:
+            quoted = True
+        elif byte in (91, 123):
+            depth += 1
+            if depth > 32:
+                raise ProjectError('I/O JSON nesting exceeds 32 levels')
+        elif byte in (93, 125):
+            depth -= 1
+
     def unique_pairs(pairs):
         result = {}
         for key, value in pairs:
