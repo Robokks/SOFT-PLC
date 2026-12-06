@@ -29,7 +29,7 @@ fn exact(s:&mut TcpStream,mut data:&mut [u8],deadline:Instant)->Result<()>{while
 impl Transport for Tcp{
  fn request(&mut self,unit:u8,pdu:&[u8],deadline:Instant)->Result<Vec<u8>>{
   if !(1..=247).contains(&unit)||pdu.is_empty()||pdu.len()>253{return Err("invalid Modbus request".into());}
-  let result=(||{if self.stream.is_none(){self.stream=Some(TcpStream::connect_timeout(&self.address,left(deadline)?).map_err(|e|e.to_string())?);}
+  let result:Result<Vec<u8>>=(||{if self.stream.is_none(){self.stream=Some(TcpStream::connect_timeout(&self.address,left(deadline)?).map_err(|e|e.to_string())?);}
    let s=self.stream.as_mut().ok_or("no Modbus socket")?;self.tx=self.tx.wrapping_add(1);
    let mut frame=Vec::with_capacity(pdu.len()+7);frame.extend(self.tx.to_be_bytes());frame.extend([0,0]);frame.extend(((pdu.len()+1)as u16).to_be_bytes());frame.push(unit);frame.extend(pdu);
    let mut sent=0;while sent<frame.len(){s.set_write_timeout(Some(left(deadline)?)).map_err(|e|e.to_string())?;let n=s.write(&frame[sent..]).map_err(|e|e.to_string())?;if n==0{return Err("Modbus TCP write EOF".into());}sent+=n;}
