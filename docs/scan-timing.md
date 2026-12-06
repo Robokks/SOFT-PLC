@@ -57,3 +57,5 @@ thresholds on shared hosted runners. A long-duration target machine benchmark,
 physical I/O and OS tuning are still required before claiming real-time
 performance or hardware minimums. No safety certification.
 
+
+Paced execution separates actual elapsed time (for generic Program implementations and runtime cycle time) from scheduled release delta (for OB dispatch and scheduler-managed elapsed time). Matching main OB and runtime periods produce exactly one main invocation per executed release even when wakes vary; skipped slots advance the logical clock without catch-up bursts. In paced mode OB elapsed time follows the release grid, with skipped periods included. Affinity is read back and verified on both Linux and Windows using the actual thread mask; explicit restore is tested on both platforms. `available_cores` reflects the Linux current allowed thread mask and Windows process mask; `current_affinity` reads the actual thread mask.

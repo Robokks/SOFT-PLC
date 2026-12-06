@@ -121,6 +121,9 @@ impl Program for Scheduler {
         Ok(())
     }
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.dispatch(m,elapsed)}
+    fn execute_paced(&mut self,m:&mut Memory,_elapsed:Duration,release_delta:Duration)->Result<()>{
+        self.dispatch(m,release_delta)
+    }
     fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()> {
         let i=self.tasks.iter().position(|t|t.config.kind==Kind::Main).ok_or("main OB absent")?;
         self.invoke(i,m,elapsed,self.clock_us,Instant::now(),None,false)

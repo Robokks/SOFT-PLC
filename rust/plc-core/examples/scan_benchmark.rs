@@ -26,12 +26,10 @@ fn run(tags:usize,period:u64,scans:usize,config:Scheduling,updates:usize,max_p99
   let wall=start.elapsed();r.stop()?;Ok(wall)
  })();
  let restore=g.restore();let wall=result?;restore?;
- // Each CPU release invokes the real main OB at most once, and the actual
- // VM writes are checked. Sub-microsecond rounding in the scheduler's
- // logical clock may cause a main release to be deferred; report its count.
+ // One main OB per paced runtime release when both periods match.
  let ob=r.program().tasks()[0].diagnostics();
  let d=r.diagnostics();
- if d.cycles!=scans as u64||d.wake_samples!=scans as u64||ob.cycles==0||ob.cycles>d.cycles{return Err("scan/OB accounting mismatch".into());}
+ if d.cycles!=scans as u64||d.wake_samples!=scans as u64||ob.cycles!=d.cycles{return Err("scan/OB accounting mismatch".into());}
  for id in 0..updates{if r.memory().read(id)?!=&Value::DInt(ob.cycles as i32){return Err("VM update count mismatch".into());}}
  if updates<tags&&r.memory().read(updates)?!=&Value::DInt(0){return Err("unmodified tag corrupted".into());}
  wake.sort_unstable();durations.sort_unstable();

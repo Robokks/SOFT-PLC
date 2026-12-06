@@ -29,18 +29,20 @@ pub trait Program{
     fn max_tick_period(&self)->Option<Duration>{None}
     fn startup(&mut self,_:&mut Memory)->Result<()>{Ok(())}
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>;
+    /// Paced release delta is separate from measured physical elapsed time.
+    fn execute_paced(&mut self,m:&mut Memory,elapsed:Duration,_release_delta:Duration)->Result<()>{self.execute(m,elapsed)}
     fn step(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.execute(m,elapsed)}
     fn reset(&mut self)->Result<()>{Ok(())}
 }
 pub trait Io{fn set_fault(&mut self,_:bool){} fn read_inputs(&mut self,m:&mut Memory)->Result<()>;fn write_outputs(&mut self,m:&Memory)->Result<()>;fn safe_outputs(&mut self,m:&Memory)->Result<()>{self.write_outputs(m)}}
 pub struct VirtualIo;
 impl Io for VirtualIo{fn read_inputs(&mut self,_:&mut Memory)->Result<()>{Ok(())}fn write_outputs(&mut self,_:&Memory)->Result<()>{Ok(())}}
-pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,state:State,fault:Option<String>,period:Duration,watchdog:Duration,previous:Option<Instant>,next:Option<Instant>}
+pub struct Runtime<P,I>{memory:Memory,diagnostics:Diagnostics,program:P,io:I,state:State,fault:Option<String>,period:Duration,watchdog:Duration,previous:Option<Instant>,previous_release:Option<Instant>,next:Option<Instant>}
 impl<P:Program,I:Io> Runtime<P,I>{
     pub fn new(mut memory:Memory,program:P,io:I,period:Duration,watchdog:Duration)->Result<Self>{
         if period<Duration::from_millis(1)||period>Duration::from_secs(60)||watchdog<Duration::from_millis(1)||watchdog>Duration::from_secs(60){return Err("invalid timing".into());}
         if program.max_tick_period().is_some_and(|p|period>p){return Err("runtime tick exceeds shortest OB period".into());}
-        memory.zero_outputs();Ok(Self{memory,program,io,state:State::Stop,fault:None,period,watchdog,previous:None,next:None,diagnostics:Diagnostics::default()})
+        memory.zero_outputs();Ok(Self{memory,program,io,state:State::Stop,fault:None,period,watchdog,previous:None,previous_release:None,next:None,diagnostics:Diagnostics::default()})
     }
     pub fn state(&self)->State{self.state}
     pub fn memory(&self)->&Memory{&self.memory}
@@ -56,15 +58,15 @@ impl<P:Program,I:Io> Runtime<P,I>{
         if let Err(e)=self.safe(){return Err(self.fail(e));}
         let t=Instant::now();if let Err(e)=self.program.startup(&mut self.memory){return Err(self.fail(e));}
         if t.elapsed()>self.watchdog{return Err(self.fail("startup watchdog".into()));}
-        self.state=State::Run;self.previous=None;self.next=Some(Instant::now());Ok(())
+        self.state=State::Run;self.previous=None;self.previous_release=None;self.next=Some(Instant::now());Ok(())
     }
-    pub fn stop(&mut self)->Result<()>{if self.state!=State::Fault{self.state=State::Stop;}self.previous=None;self.next=None;self.safe().map_err(|e|self.fail(e))}
-    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.io.set_fault(false);self.fault=None;self.previous=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
-    pub fn step(&mut self)->Result<()>{if self.state!=State::Stop{return Err("STOP required".into());}self.scan(false,Instant::now())}
-    pub fn run_once(&mut self)->Result<()>{if self.state!=State::Run{return Err("RUN required".into());}self.scan(true,Instant::now())}
-    fn scan(&mut self,publish:bool,t:Instant)->Result<()>{
+    pub fn stop(&mut self)->Result<()>{if self.state!=State::Fault{self.state=State::Stop;}self.previous=None;self.previous_release=None;self.next=None;self.safe().map_err(|e|self.fail(e))}
+    pub fn reset(&mut self)->Result<()>{if self.state==State::Run{return Err("stop before reset".into());}self.memory.reset();if let Err(e)=self.program.reset(){return Err(self.fail(e));}if let Err(e)=self.safe(){return Err(self.fail(e));}self.state=State::Stop;self.io.set_fault(false);self.fault=None;self.previous=None;self.previous_release=None;self.next=None;self.diagnostics=Diagnostics::default();Ok(())}
+    pub fn step(&mut self)->Result<()>{if self.state!=State::Stop{return Err("STOP required".into());}self.scan(false,Instant::now(),None)}
+    pub fn run_once(&mut self)->Result<()>{if self.state!=State::Run{return Err("RUN required".into());}self.scan(true,Instant::now(),None)}
+    fn scan(&mut self,publish:bool,t:Instant,release_delta:Option<Duration>)->Result<()>{
         let elapsed=self.previous.map_or(self.period,|p|t.duration_since(p));self.previous=if publish{Some(t)}else{None};
-        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}if publish{self.program.execute(&mut self.memory,elapsed)?;}else{self.program.step(&mut self.memory,elapsed)?;}if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}Ok(())})();
+        let r:Result<()>=(||{self.io.read_inputs(&mut self.memory)?;if let Some(id)=self.memory.find("System.CycleTime"){self.memory.write(id,Value::Time(elapsed.as_millis().min(i64::MAX as u128) as i64))?;}if publish{if let Some(dt)=release_delta{self.program.execute_paced(&mut self.memory,elapsed,dt)?;}else{self.program.execute(&mut self.memory,elapsed)?;}}else{self.program.step(&mut self.memory,elapsed)?;}if t.elapsed()>self.watchdog{return Err("watchdog exceeded".into());}if publish{self.io.write_outputs(&self.memory)?;}else{self.safe()?;}if t.elapsed()>self.watchdog{return Err("I/O watchdog exceeded".into());}Ok(())})();
         self.diagnostics.scan_sample(t.elapsed(),self.period);r.map_err(|e|self.fail(e))
     }
     /// Nonblocking absolute-deadline scan. External event loops wait until
@@ -73,8 +75,14 @@ impl<P:Program,I:Io> Runtime<P,I>{
         if self.state!=State::Run{return Err("RUN required".into());}
         let due=self.next.ok_or("missing scan release")?;let start=Instant::now();
         if start<due{return Ok(false);}
-        self.diagnostics.wake_sample(start.duration_since(due));
-        self.scan(true,start)?;
+        let late=start.duration_since(due);
+        self.diagnostics.wake_sample(late);
+        // Execute the most recent release slot if wake-up is multiple periods
+        // late. Dispatch on that grid, not on variable wake-up intervals.
+        let effective=start-nanos(late.as_nanos()%self.period.as_nanos());
+        let delta=self.previous_release.map_or(self.period,|p|effective.duration_since(p));
+        self.previous_release=Some(effective);
+        self.scan(true,start,Some(delta))?;
         let (next,skipped)=advance(due,Instant::now(),self.period);
         self.next=Some(next);
         if skipped>0{self.diagnostics.resyncs=self.diagnostics.resyncs.saturating_add(1);self.diagnostics.missed_releases=self.diagnostics.missed_releases.saturating_add(skipped);}
