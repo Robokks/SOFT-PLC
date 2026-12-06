@@ -1,5 +1,5 @@
 //! Cooperative OB dispatch, with VM instruction checkpoints. No hardware preemption.
-use crate::{memory::{Memory,Result,Value},runtime::Program,vm::Vm,sfc::Chart};
+use crate::{memory::{Memory,Result,Value},runtime::Program,vm::Vm,sfc::Chart,mixed::MixedProgram};
 use std::{collections::HashSet,time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -12,7 +12,7 @@ pub struct TaskDiagnostics {
     pub max_duration:Duration,pub max_release_jitter:Duration,
 }
 type Callback=Box<dyn FnMut(&mut Memory,Duration)->Result<()>+Send>;
-enum Entry { Callback(Callback), Compiled(Vm), Sequential(Chart) }
+enum Entry { Callback(Callback), Compiled(Vm), Sequential(Chart), Mixed(MixedProgram) }
 pub struct Task {
     config:Config, entry:Option<Entry>,order:usize, diagnostics:TaskDiagnostics,
     next_us:u128,last_us:Option<u128>,
@@ -23,6 +23,8 @@ impl Task {
     }
     pub fn compiled(config:Config,vm:Vm)->Self{Self{config,order:0,entry:Some(Entry::Compiled(vm)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
     pub fn sequential(config:Config,chart:Chart)->Self{Self{config,order:0,entry:Some(Entry::Sequential(chart)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
+    pub fn mixed(config:Config,program:MixedProgram)->Self{Self{config,order:0,entry:Some(Entry::Mixed(program)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
+    pub fn mixed_program(&self)->Option<&MixedProgram>{match &self.entry{Some(Entry::Mixed(p))=>Some(p),_=>None}}
     pub fn config(&self)->Config{self.config}
     pub fn diagnostics(&self)->&TaskDiagnostics{&self.diagnostics}
 
@@ -65,6 +67,12 @@ impl Scheduler {
                 Ok(())
             }),
             Entry::Sequential(chart)=>chart.scan_checkpoint(m,elapsed,&mut |m|{
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
+                if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
+                Ok(())
+            }),
+            Entry::Mixed(program)=>program.scan_checkpoint(m,elapsed,&mut |m|{
                 if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
                 if preempt{self.service(m,base_us.saturating_add(base.elapsed().as_micros()),base_us,base,Some(c.priority),Some(deadline))?;}
                 if Instant::now()>=deadline{return Err("active OB watchdog exceeded".into());}
@@ -114,6 +122,6 @@ impl Program for Scheduler {
         self.invoke(i,m,elapsed,self.clock_us,Instant::now(),None,false)
     }
     fn reset(&mut self)->Result<()> {
-        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();match &mut t.entry{Some(Entry::Compiled(vm))=>vm.reset()?,Some(Entry::Sequential(chart))=>chart.reset()?,_=>{}}}Ok(())
+        self.rearm();for t in &mut self.tasks{t.diagnostics=TaskDiagnostics::default();match &mut t.entry{Some(Entry::Compiled(vm))=>vm.reset()?,Some(Entry::Sequential(chart))=>chart.reset()?,Some(Entry::Mixed(p))=>p.reset()?,_=>{}}}Ok(())
     }
 }

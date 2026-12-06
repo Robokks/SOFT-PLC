@@ -63,6 +63,7 @@ impl Memory {
         self.names.insert(name.into(),id);Ok(id)
     }
     /// PLC code cannot overwrite the input image or runtime-owned cycle time.
+    pub fn tag_area(&self,id:TagId)->Result<Area>{Ok(self.tags.get(id).ok_or("invalid tag")?.area)}
     pub fn is_input(&self,id:TagId)->Result<bool>{Ok(self.tags.get(id).ok_or("invalid tag")?.area==Area::Input)}
     pub fn is_output(&self,id:TagId)->Result<bool>{Ok(self.tags.get(id).ok_or("invalid tag")?.area==Area::Output)}
     pub fn program_writable(&self,id:TagId)->Result<bool>{

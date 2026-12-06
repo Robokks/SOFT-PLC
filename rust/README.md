@@ -138,3 +138,35 @@ nested levels. No allocation of chart traversal buffers during scans.
 This is a typed chart API, not vendor SFC XML import or a claim of complete
 IEC/vendor conformance. Status outputs represent the action phase, while
 step state reflects the committed marking for the next scan.
+
+### Batch 7 Item 1 — Mixed-language execution
+
+`mixed::MixedProgram` owns a bounded ordered call tree. `Task::mixed(config,
+program)` runs it within one OB invocation, with the same elapsed time and
+watchdog/checkpoint callback across all leaves. `Body::compile` selects the
+existing ST, LAD, STL, Mitsubishi IL or FBD compiler; `Body::Compiled` also
+accepts preconfigured VMs with standard/user instances. `Body::Sequential`
+runs an SFC chart, and `Body::Calls` nests ordered calls. Each leaf executes
+synchronously, so later blocks immediately observe earlier shared-memory writes.
+A normal runtime scan samples physical I/O once and publishes once, not once per
+language. Higher-priority OBs can preempt at existing checkpoints.
+
+`Call::fc` uses explicit local frame tags (Area::Local) reinitialized on entry;
+`Call::fb` uses an existing unique instance DB and retains its memory and
+owned VM state. `Ports` lists typed source/destination transfers, sampled
+before batch writes. Input copies occur before the body, output copies only
+after successful completion. Locals and scalar transfer buffers are allocated
+during construction. CPU RESET clears all owned VM/chart state and diagnostics
+recursively; Runtime also resets shared memory. A failed call aborts the rest of
+the tree and reports the full call path to the OB/CPU fault handler. Earlier
+marker/DB writes are not rolled back; physical output image is masked on fault.
+
+The call tree is static, limited to 4096 calls/ports and 16 levels, without
+recursion or shared dynamic instance reentry. Distinct FB call nodes must own
+distinct DB numbers; FC local tags must be unique. This is explicit project-level
+call composition, not yet cross-language CALL mnemonic resolution in vendor
+source, automatic interface generation, or enforcement of local-only access
+inside arbitrary compiled code. FC direct VM instances remain owned until CPU
+RESET; use explicit nested FBs for persistent instance DB interfaces.
+Tests cover all five Batch 6 languages, ST, typed nested FC/FB handoff, reset,
+deterministic single-scan ordering and fault propagation.
