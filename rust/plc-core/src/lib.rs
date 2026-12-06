@@ -31,3 +31,5 @@ pub mod fbd;
 pub mod sfc;
 
 pub mod mixed;
+
+pub mod tia;

@@ -170,3 +170,44 @@ inside arbitrary compiled code. FC direct VM instances remain owned until CPU
 RESET; use explicit nested FBs for persistent instance DB interfaces.
 Tests cover all five Batch 6 languages, ST, typed nested FC/FB handoff, reset,
 deterministic single-scan ordering and fault propagation.
+
+### Batch 7 Item 2 — Siemens SimaticML importer
+
+`tia::TiaProject::from_xml`, `add_xml`, `from_files`, and `from_zip`
+parse TIA Portal Openness exported XML and ZIPs containing it. Raw .ap17/.ap18
+project databases and binary-only archives are not XML; export via TIA
+Openness first. Namespace versions are accepted by local element name.
+DTD is disabled, file/archive limits are enforced, ZIP entries are read in
+memory without extracting paths, and UTF-8 / BOM UTF-16 are supported.
+Metadata covers OB/FC/FB/global DB/instance DB, symbolic tags/addresses,
+block numbers, namespace, layout, instance relationship, interface sections,
+nested members, vendor datatypes/start values/remanence, compile-unit language,
+raw network XML, FlgNet access/part/wire graph and tokenized STL statements.
+Unknown network bodies/types are retained for diagnosis.
+
+`load_memory` strictly builds the shared memory image from all imported tags
+and DBs. Unsupported datatypes, overlapping addresses and mismatches reject
+loading; symbolic optimized DB fields are not assigned invented absolute
+offsets. BOOL/BYTE/SINT/USINT/INT/DINT/LINT/ULINT/REAL/LREAL/TIME/STRING and
+WORD/DWORD bit patterns are mapped. WORD and DWORD use signed INT/DINT
+storage with identical bits, not unsigned arithmetic semantics. UINT/UDINT,
+LTIME, arrays, UDTs and hardware/system types are retained as metadata but
+not silently coerced. STRING max length is checked on initial import; runtime
+storage uses the existing generic 254-byte limit. TIME is internal 64-bit ms;
+raw Siemens TIME/STRING addressing is rejected. Retain metadata is not yet
+mapped to warm-start persistence.
+
+`compile_block(name, instance_db, &mut memory, budget)` produces a
+MixedProgram from supported networks for use in Task::mixed, with staged
+local declarations and an explicit matching instance DB for FBs.
+Flgnets lower to the common typed FBD VM: series contacts (NO/NC),
+terminal normal/set/reset/negated coils, AND/OR merges, and simple
+unconditionally enabled arithmetic/comparison nodes. STL StatementList
+tokens lower to the existing STL compiler; adjacent STL networks are combined.
+Unknown instructions, conditional EN/ENO, arbitrary vendor CALL linking,
+complex accesses, coil continuation, tokenized SCL, instance timers and
+unsupported types are explicit errors. FC/FB call interfaces and OB task
+periods remain caller-configured; compile_block is not a whole-project
+automatic executable loader. Tests are synthetic Openness-shaped exports,
+not private industrial project data. Reference: Siemens Openness export
+documentation (https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/export/import/importing/exporting-data-of-a-plc-device/blocks/exporting-blocks).
