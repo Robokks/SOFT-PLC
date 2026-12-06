@@ -1,0 +1,17 @@
+[package]
+name = "softplc-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[lib]
+name = "softplc_host"
+crate-type = ["rlib", "cdylib"]
+[[bin]]
+name = "softplc-runtime"
+path = "src/main.rs"
+[dependencies]
+softplc-core = { path = "../plc-core" }
+softplc-project = { path = "../plc-project" }
+softplc-platform = { path = "../plc-platform" }
+serde_json = "1"
+ctrlc = "3.4"

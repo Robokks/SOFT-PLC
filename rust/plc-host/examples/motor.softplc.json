@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "name": "LabVIEW motor interlock",
+  "tags": [
+    {
+      "name": "Start",
+      "region": "Input",
+      "db": 1,
+      "offset": null,
+      "bit": null,
+      "datatype": "BOOL",
+      "initial": "FALSE"
+    },
+    {
+      "name": "Stop",
+      "region": "Input",
+      "db": 1,
+      "offset": null,
+      "bit": null,
+      "datatype": "BOOL",
+      "initial": "FALSE"
+    },
+    {
+      "name": "Motor",
+      "region": "Output",
+      "db": 1,
+      "offset": null,
+      "bit": null,
+      "datatype": "BOOL",
+      "initial": "FALSE"
+    },
+    {
+      "name": "Speed",
+      "region": "Input",
+      "db": 1,
+      "offset": null,
+      "bit": null,
+      "datatype": "REAL",
+      "initial": "0"
+    },
+    {
+      "name": "ActualSpeed",
+      "region": "Output",
+      "db": 1,
+      "offset": null,
+      "bit": null,
+      "datatype": "REAL",
+      "initial": "0"
+    }
+  ],
+  "obs": [
+    {
+      "number": 1,
+      "kind": "Main",
+      "period_ms": 10,
+      "priority": 1,
+      "watchdog_ms": 100,
+      "networks": [
+        {
+          "name": "Interlock",
+          "language": "ST",
+          "source": "Motor := Start AND NOT Stop; ActualSpeed := Speed;"
+        }
+      ]
+    }
+  ],
+  "import": null
+}

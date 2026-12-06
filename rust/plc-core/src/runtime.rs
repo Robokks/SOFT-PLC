@@ -101,6 +101,12 @@ impl<P:Program,I:Io> Runtime<P,I>{
 
 // Offline simulator only: external drivers retain exclusive ownership of real inputs.
 impl<P:Program> Runtime<P,VirtualIo>{
+ pub fn set_virtual_inputs(&mut self,values:&[(usize,Value)])->Result<()>{
+  if values.len()>10000{return Err("simulation input limit".into());}
+  let mut seen=std::collections::HashSet::new();
+  for (id,_) in values{if !self.memory.is_input(*id)?||!seen.insert(*id){return Err("invalid or duplicate simulation input".into());}}
+  self.memory.write_batch(values)
+ }
  pub fn set_virtual_input(&mut self,name:&str,value:Value)->Result<()>{let id=self.memory.find(name).ok_or("unknown simulation input")?;if !self.memory.is_input(id)?{return Err("only simulation input tags may be edited".into());}self.memory.write(id,value)}
 }
 

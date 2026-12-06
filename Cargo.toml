@@ -1,3 +1,3 @@
 [workspace]
-members = ["rust/plc-core", "rust/plc-studio", "rust/plc-platform"]
+members = ["rust/plc-core", "rust/plc-studio", "rust/plc-platform", "rust/plc-project", "rust/plc-host"]
 resolver = "2"

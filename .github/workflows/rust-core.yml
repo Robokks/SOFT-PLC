@@ -56,6 +56,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Linux release C ABI smoke
+        if: runner.os == 'Linux'
+        run: python tests/portable_abi.py target/release rust/plc-host/examples/motor.softplc.json
+      - name: Build portable Windows x64 runtime and DLL (static CRT)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_DIR: portable-target
+        run: |
+          cargo +stable build -p softplc-host --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force portable | Out-Null
+          Copy-Item portable-target/x86_64-pc-windows-msvc/release/softplc-runtime.exe portable/
+          Copy-Item portable-target/x86_64-pc-windows-msvc/release/softplc_host.dll portable/
+          Copy-Item rust/plc-host/include/softplc_host.h portable/
+          Copy-Item rust/plc-host/examples/motor.softplc.json portable/
+          Copy-Item docs/labview-deployment.md portable/README.md
+          python tests/check_windows_pe.py portable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/portable_abi.py portable portable/motor.softplc.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path portable/* -DestinationPath softplc-windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: softplc-windows-x64-portable
+          path: softplc-windows-x64.zip
+          if-no-files-found: error
       - name: Compare actual C++ and Rust scheduler lifecycle
         env:
           SOFTPLC_COMPILER: msvc

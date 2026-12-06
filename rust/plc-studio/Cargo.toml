@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+softplc-project = { path = "../plc-project" }
 softplc-core = { path = "../plc-core" }
 softplc-platform = { path = "../plc-platform" }
 serde = { version = "1", features = ["derive"] }
