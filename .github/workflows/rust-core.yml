@@ -17,3 +17,10 @@ jobs:
       - run: rustup update stable
       - run: cargo +stable test --workspace
       - run: cargo +stable build --workspace --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare actual C++ and Rust scheduler lifecycle
+        env:
+          SOFTPLC_COMPILER: msvc
+        run: python tests/scheduler_parity.py

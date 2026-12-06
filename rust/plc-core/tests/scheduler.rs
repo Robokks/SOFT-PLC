@@ -11,7 +11,7 @@ fn priorities_periods_startup_and_coalescing(){
     let mut s=Scheduler::new(tasks).unwrap();let mut m=Memory::default();
     s.startup(&mut m).unwrap();s.execute(&mut m,ms(10)).unwrap();
     s.execute(&mut m,ms(20)).unwrap();s.execute(&mut m,ms(65)).unwrap();
-    assert_eq!(*log.lock().unwrap(),vec![(100,0),(1,10),(35,20),(1,20),(35,65),(1,65)]);
+    assert_eq!(*log.lock().unwrap(),vec![(100,10),(1,10),(35,20),(1,20),(35,65),(1,65)]);
     let d=s.tasks().iter().find(|t|t.config().ob==35).unwrap().diagnostics();
     assert_eq!(d.cycles,2);assert_eq!(d.missed,2);
     log.lock().unwrap().clear();s.step(&mut m,ms(10)).unwrap();

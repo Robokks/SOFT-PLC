@@ -14,14 +14,14 @@ pub struct TaskDiagnostics {
 type Callback=Box<dyn FnMut(&mut Memory,Duration)->Result<()>+Send>;
 enum Entry { Callback(Callback), Compiled(Vm) }
 pub struct Task {
-    config:Config, entry:Option<Entry>, diagnostics:TaskDiagnostics,
+    config:Config, entry:Option<Entry>,order:usize, diagnostics:TaskDiagnostics,
     next_us:u128,last_us:Option<u128>,
 }
 impl Task {
     pub fn new(config:Config,entry:impl FnMut(&mut Memory,Duration)->Result<()>+Send+'static)->Self {
-        Self{config,entry:Some(Entry::Callback(Box::new(entry))),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}
+        Self{config,order:0,entry:Some(Entry::Callback(Box::new(entry))),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}
     }
-    pub fn compiled(config:Config,vm:Vm)->Self{Self{config,entry:Some(Entry::Compiled(vm)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
+    pub fn compiled(config:Config,vm:Vm)->Self{Self{config,order:0,entry:Some(Entry::Compiled(vm)),diagnostics:TaskDiagnostics::default(),next_us:0,last_us:None}}
     pub fn config(&self)->Config{self.config}
     pub fn diagnostics(&self)->&TaskDiagnostics{&self.diagnostics}
 
@@ -38,7 +38,8 @@ impl Scheduler {
               c.watchdog<Duration::from_millis(1)||c.watchdog>Duration::from_secs(60)||
               c.period<Duration::from_millis(1)||c.period>Duration::from_secs(60){return Err("invalid OB configuration".into());}
         }
-        tasks.sort_by(|a,b|b.config.priority.cmp(&a.config.priority).then(a.config.ob.cmp(&b.config.ob)));
+        for (i,t) in tasks.iter_mut().enumerate(){t.order=i;}
+        tasks.sort_by(|a,b|b.config.priority.cmp(&a.config.priority));
         let mut s=Self{tasks,clock_us:0,first:true};s.rearm();Ok(s)
     }
     pub fn tasks(&self)->&[Task]{&self.tasks}
@@ -95,7 +96,9 @@ impl Program for Scheduler {
     fn max_tick_period(&self)->Option<Duration>{self.tasks.iter().filter(|t|t.config.kind!=Kind::Startup).map(|t|t.config.period).min()}
     fn startup(&mut self,m:&mut Memory)->Result<()>{
         self.rearm();
-        for i in 0..self.tasks.len(){if self.tasks[i].config.kind==Kind::Startup{self.invoke(i,m,Duration::ZERO,0,Instant::now(),None,false)?;}}
+        let mut startup:Vec<_>=(0..self.tasks.len()).filter(|&i|self.tasks[i].config.kind==Kind::Startup).collect();
+        startup.sort_by_key(|&i|self.tasks[i].order);
+        for i in startup{let dt=self.tasks[i].config.period;self.invoke(i,m,dt,0,Instant::now(),None,false)?;}
         Ok(())
     }
     fn execute(&mut self,m:&mut Memory,elapsed:Duration)->Result<()>{self.dispatch(m,elapsed)}
